@@ -10,6 +10,9 @@
 //!   is masked; the masked copy goes on (but never into the lexicon learner) and the original buffer is zeroed.
 //! * a public address (`0x` + 40 hex), request ids and ordinary numbers ("데미지 2500") pass untouched.
 //!
+//! Zero-width, bidi and tag characters and full-width forms are seen through: the detectors also run on a folded
+//! scan view (zeroed after use) and its spans map back to the original bytes. The routed text is never rewritten.
+//!
 //! zena-core has no word list and no crypto crate: the BIP-39 English list comes in as a word predicate (the app
 //! wires premium-discount-identity's list), and zeroing is done by hand ([`zeroize_string`]).
 
@@ -477,7 +480,87 @@ pub(crate) fn find_pii(text: &str, is_seed_word: Option<&dyn Fn(&str) -> bool>) 
     )
 }
 
+/// How the scan view sees one character: `None` drops it, `Some(c)` keeps it unchanged, anything else folds it.
+/// Every mapping is no longer in UTF-8 than its input, so the view never outgrows the raw text.
+fn fold_scan(c: char) -> Option<char> {
+    match c {
+        // Same classes as premium-discount-nav privacy.rs:528-534 at 9c53374 (private there), minus the line and
+        // paragraph separators, which must end a digit run rather than join two lines' numbers.
+        '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}' => None,
+        '\u{2028}' | '\u{2029}' => Some('\n'),
+        c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => Some('\n'),
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
+        '\u{3000}' | '\u{00A0}' => Some(' '),
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => Some('-'),
+        c => Some(c),
+    }
+}
+
+/// The folded copy the detectors see a second time, with the raw byte offset of every view byte (plus `raw.len()`
+/// at the end). The copy is zeroed on drop; no `Debug`, so it cannot be logged.
+struct ScanView {
+    text: String,
+    raw_at: Vec<usize>,
+}
+
+impl ScanView {
+    /// `None` when folding changes nothing (the raw scan already saw it all).
+    fn build(raw: &str) -> Option<ScanView> {
+        if raw.chars().all(|c| fold_scan(c) == Some(c)) {
+            return None;
+        }
+        // Folding never lengthens a char, so this buffer never reallocates (no stray copy of the secret).
+        let mut text = String::with_capacity(raw.len());
+        let cap = text.capacity();
+        let mut raw_at = Vec::with_capacity(raw.len() + 1);
+        for (at, c) in raw.char_indices() {
+            match fold_scan(c) {
+                None => {}
+                Some(f) if f == c => {
+                    text.push(c);
+                    raw_at.extend((0..c.len_utf8()).map(|j| at + j));
+                }
+                Some(f) => {
+                    text.push(f);
+                    raw_at.extend(std::iter::repeat_n(at, f.len_utf8()));
+                }
+            }
+        }
+        raw_at.push(raw.len());
+        debug_assert!(text.capacity() == cap, "the scan view reallocated");
+        Some(ScanView { text, raw_at })
+    }
+
+    /// A view span as raw bytes: the end stops just before the next kept char, so the span may cover the
+    /// invisible characters inside (and right after) it.
+    fn to_raw(&self, s: PiiSpan) -> PiiSpan {
+        PiiSpan {
+            start: self.raw_at[s.start],
+            end: self.raw_at[s.end],
+            kind: s.kind,
+        }
+    }
+}
+
+impl Drop for ScanView {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.text);
+    }
+}
+
+/// Spans on the raw text and, when it folds, on the scan view (mapped back), so a seen-through form is caught and
+/// nothing is detected less than on the raw text alone.
 fn find_pii_with(text: &str, seed_check: SeedCheck<'_>) -> Vec<PiiSpan> {
+    let mut spans = detect_spans(text, seed_check);
+    if let Some(view) = ScanView::build(text) {
+        spans.extend(detect_spans(&view.text, seed_check).into_iter().map(|s| view.to_raw(s)));
+    }
+    spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+    spans.dedup();
+    spans
+}
+
+fn detect_spans(text: &str, seed_check: SeedCheck<'_>) -> Vec<PiiSpan> {
     let mut spans: Vec<PiiSpan> = digit_runs(text)
         .iter()
         .filter_map(|r| {
@@ -505,7 +588,6 @@ fn find_pii_with(text: &str, seed_check: SeedCheck<'_>) -> Vec<PiiSpan> {
             }
         }
     }
-    spans.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
     spans
 }
 
@@ -516,6 +598,23 @@ fn mask_token(kind: PiiKind) -> &'static str {
         PiiKind::UserPath => "[USER]",
         PiiKind::LongDigits | PiiKind::Hard(_) => "####",
     }
+}
+
+/// `raw` with every span (sorted by start) replaced by its mask token; overlapping spans are masked as one.
+fn mask_spans(raw: &str, spans: &[PiiSpan]) -> String {
+    let mut sanitized = String::with_capacity(raw.len());
+    let mut at = 0;
+    for s in spans {
+        if s.start < at {
+            at = at.max(s.end);
+            continue;
+        }
+        sanitized.push_str(&raw[at..s.start]);
+        sanitized.push_str(mask_token(s.kind));
+        at = s.end;
+    }
+    sanitized.push_str(&raw[at..]);
+    sanitized
 }
 
 /// The ingress gate with an optional BIP-39 word predicate or full span detector.
@@ -577,17 +676,7 @@ impl<'a> IngressPiiScrubber<'a> {
         if spans.is_empty() {
             return IngressVerdict::Clean(std::mem::take(raw));
         }
-        let mut sanitized = String::with_capacity(raw.len());
-        let mut at = 0;
-        for s in &spans {
-            if s.start < at {
-                continue;
-            }
-            sanitized.push_str(&raw[at..s.start]);
-            sanitized.push_str(mask_token(s.kind));
-            at = s.end;
-        }
-        sanitized.push_str(&raw[at..]);
+        let sanitized = mask_spans(raw, &spans);
         zeroize_string(raw);
         IngressVerdict::Scrubbed {
             sanitized_text: sanitized,
@@ -836,5 +925,110 @@ mod tests {
         let mut s = String::from("secret");
         zeroize_string(&mut s);
         assert!(s.is_empty());
+    }
+
+    // The fixtures of the tests above, reused (no new resident-number literal).
+    const RRN: &str = "900101-1234567";
+    const RRN_LINE: &str = "주민번호 9001012234567 이야";
+    const CARD: &str = "4111 1111 1111 1111";
+    const PHONE: &str = "010-1234-5678";
+
+    /// The full-width form of every printable ASCII character.
+    fn fw(s: &str) -> String {
+        s.chars()
+            .map(|c| if ('!'..='~').contains(&c) { char::from_u32(c as u32 + 0xFEE0).unwrap() } else { c })
+            .collect()
+    }
+
+    fn span(start: usize, end: usize, kind: PiiKind) -> PiiSpan {
+        PiiSpan { start, end, kind }
+    }
+
+    fn assert_hard(line: &str, kind: SecretKind) {
+        let mut buf = line.to_string();
+        let v = scrub_or_block_ingress(&mut buf, &stub);
+        assert_eq!(v, IngressVerdict::HardBlocked { kind }, "{:?}", line.escape_unicode().to_string());
+        assert!(buf.is_empty(), "the buffer is left empty");
+    }
+
+    #[test]
+    fn invisible_and_full_width_forms_cannot_split_a_hard_secret() {
+        assert_hard(&RRN.replace('-', "\u{200B}"), SecretKind::GovernmentIdNumber);
+        assert_hard(&RRN.replace('-', "-\u{2060}"), SecretKind::GovernmentIdNumber);
+        assert_hard(&RRN.replace('-', "\u{202E}-"), SecretKind::GovernmentIdNumber);
+        assert_hard(&fw(RRN), SecretKind::GovernmentIdNumber);
+        let d = RRN_LINE.find(|c: char| c.is_ascii_digit()).unwrap() + 6;
+        let spaced = format!("{}\u{3000}{}", &RRN_LINE[..d], &RRN_LINE[d..]);
+        assert_hard(&spaced, SecretKind::GovernmentIdNumber);
+        assert_hard(&CARD.replace(' ', "\u{200B}"), SecretKind::PaymentCardLuhn);
+        let key = format!("0x{}", "0123456789abcdef".repeat(4));
+        let split_key = format!("{}\u{200B}{}", &key[..2 + 32], &key[2 + 32..]);
+        assert_hard(&split_key, SecretKind::WalletPrivateKeyHex);
+        assert_hard(&format!("{}: hunter2", fw("password")), SecretKind::ExplicitPasswordToken);
+    }
+
+    #[test]
+    fn seen_through_forms_never_detect_less_than_the_raw_text() {
+        // Stripping the U+200B would glue "id" to the digits and end the run; the raw scan still catches it.
+        let digits: String = RRN_LINE.chars().filter(char::is_ascii_digit).collect();
+        let line = format!("id\u{200B}{digits}");
+        assert!(ScanView::build(&line).is_some());
+        assert_hard(&line, SecretKind::GovernmentIdNumber);
+    }
+
+    #[test]
+    fn soft_data_behind_invisible_or_full_width_characters_is_masked() {
+        let joined = format!("{}\u{200D}{}로 연락 줘", &PHONE[..9], &PHONE[9..]);
+        assert_eq!(
+            check(&joined),
+            IngressVerdict::Scrubbed {
+                sanitized_text: "[전화번호]로 연락 줘".into(),
+                allow_lexicon_learn: false
+            }
+        );
+        assert_eq!(
+            check(&format!("{}로 보내", fw("hong@example.com"))),
+            IngressVerdict::Scrubbed {
+                sanitized_text: "[이메일]로 보내".into(),
+                allow_lexicon_learn: false
+            }
+        );
+    }
+
+    #[test]
+    fn clean_lines_with_invisible_or_full_width_text_pass_byte_for_byte() {
+        for x in [
+            "데미지 ２５００ 들어갔어".to_string(),
+            "👨\u{200D}👩\u{200D}👧 파티 데미지 2500".to_string(),
+            format!("내 주소 0x{}\u{200B} 맞지?", "a1b2c3d4e5".repeat(4)),
+            fw("2024-11-21") + " 패치 노트",
+        ] {
+            assert!(ScanView::build(&x).is_some(), "{x}");
+            assert_eq!(check(&x), IngressVerdict::Clean(x.clone()));
+        }
+    }
+
+    #[test]
+    fn fold_scan_breaks_runs_on_line_separators() {
+        assert_eq!(fold_scan('\u{2028}'), Some('\n'));
+        assert_eq!(fold_scan('\u{200B}'), None);
+        assert_eq!(fold_scan('\u{FF19}'), Some('9'));
+        assert_eq!(fold_scan('가'), Some('가'));
+    }
+
+    #[test]
+    fn scan_view_maps_spans_back_to_raw_bytes() {
+        let view = ScanView::build("a\u{200B}\u{FF19}b").unwrap();
+        assert_eq!(view.text, "a9b");
+        assert_eq!(view.to_raw(span(1, 2, PiiKind::Phone)), span(4, 7, PiiKind::Phone));
+        assert!(ScanView::build("plain 2500").is_none());
+    }
+
+    #[test]
+    fn overlapping_spans_are_masked_as_one() {
+        assert_eq!(
+            mask_spans("abcdefghijk", &[span(2, 6, PiiKind::Email), span(4, 9, PiiKind::Phone)]),
+            "ab[이메일]jk"
+        );
     }
 }

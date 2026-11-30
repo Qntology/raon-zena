@@ -37,6 +37,7 @@ pub mod exposure;
 pub mod geometry;
 pub mod hydrate;
 pub mod ingress_guard;
+pub mod loop_route;
 pub mod nav_target;
 pub mod prompt;
 pub mod reaction;

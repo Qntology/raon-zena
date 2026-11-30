@@ -4662,7 +4662,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "lv-core"
 version = "0.1.0"
-source = "git+https://github.com/Qntology/louis-vision?rev=a2dd50a682720c622db76450c003b3ffd6785644#a2dd50a682720c622db76450c003b3ffd6785644"
+source = "git+https://github.com/Qntology/louis-vision?rev=807e45f19330ad46f095cea055a145e6e5079a75#807e45f19330ad46f095cea055a145e6e5079a75"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -4694,7 +4694,7 @@ dependencies = [
 [[package]]
 name = "lv-kernels"
 version = "0.1.0"
-source = "git+https://github.com/Qntology/louis-vision?rev=a2dd50a682720c622db76450c003b3ffd6785644#a2dd50a682720c622db76450c003b3ffd6785644"
+source = "git+https://github.com/Qntology/louis-vision?rev=807e45f19330ad46f095cea055a145e6e5079a75#807e45f19330ad46f095cea055a145e6e5079a75"
 dependencies = [
  "premium-discount-cpu-kernels",
  "rayon",
@@ -4703,7 +4703,7 @@ dependencies = [
 [[package]]
 name = "lv-screen"
 version = "0.1.0"
-source = "git+https://github.com/Qntology/louis-vision?rev=a2dd50a682720c622db76450c003b3ffd6785644#a2dd50a682720c622db76450c003b3ffd6785644"
+source = "git+https://github.com/Qntology/louis-vision?rev=807e45f19330ad46f095cea055a145e6e5079a75#807e45f19330ad46f095cea055a145e6e5079a75"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -4722,7 +4722,7 @@ dependencies = [
 [[package]]
 name = "lv-sds"
 version = "0.1.0"
-source = "git+https://github.com/Qntology/louis-vision?rev=a2dd50a682720c622db76450c003b3ffd6785644#a2dd50a682720c622db76450c003b3ffd6785644"
+source = "git+https://github.com/Qntology/louis-vision?rev=807e45f19330ad46f095cea055a145e6e5079a75#807e45f19330ad46f095cea055a145e6e5079a75"
 dependencies = [
  "premium-discount-sds",
  "serde",

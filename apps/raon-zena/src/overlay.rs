@@ -308,6 +308,9 @@ impl Overlay {
             self.nav_badges = NavBadgeOverlay::default();
             self.peripheral_arc = None;
             self.step_aside_occluded = false;
+            if let Some(mut drop_cc) = self.chat.drop_target_cc.take() {
+                zeroize_string(&mut drop_cc);
+            }
         }
         self.apply_privacy_actions(acts);
     }

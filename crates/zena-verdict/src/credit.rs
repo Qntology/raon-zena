@@ -494,6 +494,37 @@ pub fn step_fault_mask(step_friction_z: &[Option<f64>], warned_trap_mask: u16, s
     mask
 }
 
+/// A5 (`root_cause_only`): attributes fault ONLY to the first broken step in the causal chain
+/// (`missing_context_mask`, `warned_trap_mask`, or `friction_z >= BOTTLENECK_Z`), shielding downstream
+/// cascade steps (`0` when no step broke, `u16::MAX` when `shielded_defeat` is true).
+pub fn root_cause_step_fault_mask(
+    step_friction_z: &[Option<f64>],
+    warned_trap_mask: u16,
+    missing_context_mask: u16,
+    shielded_defeat: bool,
+) -> u16 {
+    if shielded_defeat {
+        return u16::MAX;
+    }
+    let n = step_friction_z.len().min(16).max(if (warned_trap_mask | missing_context_mask) != 0 {
+        16
+    } else {
+        0
+    });
+    for idx in 0..n {
+        let bit = 1u16 << idx;
+        let broken_ctx = (missing_context_mask & bit) != 0 || (warned_trap_mask & bit) != 0;
+        let broken_friction = step_friction_z
+            .get(idx)
+            .and_then(|z| *z)
+            .is_some_and(|z| z.is_finite() && z >= BOTTLENECK_Z);
+        if broken_ctx || broken_friction {
+            return bit;
+        }
+    }
+    0
+}
+
 /// Phase 4 Part 1 (FC-05): 승리 직후 부정 발화(SuppressedByFeedback) 또는 자책 패배(Shielded)가 감지되면
 /// 타임트라이얼 런 부호(`+1`/`-1`)를 중립(`0`)으로 억제해 가짜 Premium/Discount 투표를 막는다.
 pub fn adjust_run_for_feedback(run_kind: i32, feedback: Option<&ExtractedFeedback>) -> (i32, OutcomeGate) {
@@ -1093,5 +1124,19 @@ mod tests {
         assert_eq!(mask & (1 << 0), 0);
         assert_ne!(mask & (1 << 1), 0);
         assert_ne!(mask & (1 << 2), 0);
+    }
+
+    #[test]
+    fn a5_root_cause_step_fault_mask_attributes_only_first_broken_step_in_cascade() {
+        // Step 1 broke first (missing context / dropped slot), causing downstream steps 2 and 3 to stall (z=3.0).
+        let cascade = root_cause_step_fault_mask(&[Some(-0.3), Some(0.2), Some(3.0), Some(2.8)], 0, 1 << 1, false);
+        assert_eq!(cascade, 1 << 1, "only the root step 1 is blamed, not downstream steps 2/3");
+
+        // Friction-only chain: step 0 clean, step 2 first exceeds BOTTLENECK_Z, step 3 cascades -> step 2 only.
+        let friction_chain = root_cause_step_fault_mask(&[Some(-0.2), Some(0.4), Some(1.9), Some(3.4)], 0, 0, false);
+        assert_eq!(friction_chain, 1 << 2);
+
+        assert_eq!(root_cause_step_fault_mask(&[Some(-0.2), Some(0.5)], 0, 0, false), 0);
+        assert_eq!(root_cause_step_fault_mask(&[Some(3.0)], 0, 0, true), u16::MAX);
     }
 }

@@ -19,8 +19,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use nlp_nms_router::embed::{HashedNgramEmbedder, SharedEmbedder, TextEmbedder};
@@ -1848,7 +1848,7 @@ pub fn find_pd_mcp() -> Option<PathBuf> {
 /// local verdict store, pre-warm guard, and `pd_analytic`.
 pub struct PdBridge {
     pub client: Option<Arc<Mutex<PdSyncClient>>>,
-    pub sync_loop: Option<SyncLoop>,
+    pub sync_loop: Option<Arc<SyncLoop>>,
     pub filter: LocalFilter,
     pub rag: Arc<RagCoordinator>,
     pub verdicts: LocalVerdictStore,
@@ -1907,7 +1907,7 @@ impl PdBridge {
                     loop_handle.request(false);
                     deep_opt = Some(Arc::new(McpDeepSearcher::new(shared.clone())));
                     client_opt = Some(shared);
-                    sync_loop_opt = Some(loop_handle);
+                    sync_loop_opt = Some(Arc::new(loop_handle));
                 }
                 Err(e) => {
                     eprintln!("[pd-mcp] unavailable ({e:#}); running local-mirror offline mode");
@@ -2273,10 +2273,12 @@ impl PdBridge {
         }
     }
 
-    /// Calls the 11th MCP tool `pd_analytic { action: "report" }` and maps the JSON response into
-    /// `AnalyticBrief` (with `AnalyticBrief::sample_sufficient` guard, WA-11).
-    pub fn query_analytic(&self, host: &str, query: &str) -> Option<AnalyticBrief> {
-        let client = self.client.as_ref()?;
+    /// Calls the 11th MCP tool `pd_analytic { action: "report" }` using a shared client handle.
+    pub fn query_analytic_with_client(
+        client: &Arc<Mutex<PdSyncClient>>,
+        host: &str,
+        query: &str,
+    ) -> Option<AnalyticBrief> {
         let mut guard = try_lock_for(client, Duration::from_millis(450))?;
         let resp = guard
             .call(
@@ -2290,6 +2292,14 @@ impl PdBridge {
             )
             .ok()?;
         parse_analytic_brief(host, &resp)
+    }
+
+    /// Calls the 11th MCP tool `pd_analytic { action: "report" }` and maps the JSON response into
+    /// `AnalyticBrief` (with `AnalyticBrief::sample_sufficient` guard, WA-11).
+    #[allow(dead_code)]
+    pub fn query_analytic(&self, host: &str, query: &str) -> Option<AnalyticBrief> {
+        let client = self.client.as_ref()?;
+        Self::query_analytic_with_client(client, host, query)
     }
 
     /// Acknowledges unseen rejections when the user opens Stage 1 chip or Stage 2 drawer (E-16).
@@ -2343,6 +2353,163 @@ impl PdBridge {
             if let Some(mut guard) = try_lock_for(client, Duration::from_millis(150)) {
                 let _ = guard.call("pd_model_manage", json!({ "action": "evict" }));
             }
+        }
+    }
+}
+
+/// Kind of off-reflex interactive query executed by [`AsyncQueryWorker`].
+pub enum AsyncQueryKind {
+    Rag {
+        plan: ContextualQueryPlan,
+        local_grades: HashMap<String, Grade>,
+        prethink_tx: Option<Sender<crate::pipeline::AvatarCmd>>,
+        now_ms: u64,
+    },
+    Analytic {
+        host: String,
+        utterance: String,
+    },
+}
+
+/// Pending request handed off to [`AsyncQueryWorker`] so the main sensor/reflex loop never blocks on 600 ms RAG or 450 ms MCP waits.
+pub struct AsyncQueryRequest<M> {
+    pub captured_privacy_epoch: u64,
+    pub kind: AsyncQueryKind,
+    pub meta: M,
+}
+
+/// Result emitted back to the pipeline main loop once the background query completes.
+pub enum AsyncQueryOutcome {
+    Rag(RagOutcome),
+    Analytic {
+        epoch: u64,
+        brief: Option<AnalyticBrief>,
+    },
+}
+
+pub struct AsyncQueryResult<M> {
+    pub captured_privacy_epoch: u64,
+    pub outcome: AsyncQueryOutcome,
+    pub meta: M,
+}
+
+struct QuerySlot<M> {
+    pending: Mutex<(bool, Option<AsyncQueryRequest<M>>)>,
+    cv: Condvar,
+}
+
+/// Latest-wins background worker for two-track RAG and `pd_analytic` (`A4 reflex_gate` / `T2 DualPlane`).
+pub struct AsyncQueryWorker<M: Send + 'static> {
+    rag: Arc<RagCoordinator>,
+    privacy_epoch: Arc<AtomicU64>,
+    slot: Arc<QuerySlot<M>>,
+    rx: Receiver<AsyncQueryResult<M>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<M: Send + 'static> AsyncQueryWorker<M> {
+    pub fn spawn(
+        rag: Arc<RagCoordinator>,
+        sync_loop: Option<Arc<SyncLoop>>,
+        client: Option<Arc<Mutex<PdSyncClient>>>,
+        privacy_epoch: Arc<AtomicU64>,
+    ) -> Self {
+        let slot = Arc::new(QuerySlot {
+            pending: Mutex::new((false, None)),
+            cv: Condvar::new(),
+        });
+        let (tx, rx) = mpsc::channel();
+        let slot_bg = slot.clone();
+        let rag_bg = rag.clone();
+        let pe_bg = privacy_epoch.clone();
+        let thread = std::thread::Builder::new()
+            .name("zena-rag-worker".into())
+            .spawn(move || loop {
+                let req = {
+                    let mut guard = slot_bg.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if guard.0 {
+                            return;
+                        }
+                        if let Some(r) = guard.1.take() {
+                            break r;
+                        }
+                        guard = slot_bg.cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                    }
+                };
+                if req.captured_privacy_epoch != pe_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                let outcome = match req.kind {
+                    AsyncQueryKind::Rag {
+                        plan,
+                        local_grades,
+                        prethink_tx,
+                        now_ms,
+                    } => {
+                        let out = rag_bg.retrieve(
+                            &plan,
+                            sync_loop.as_deref(),
+                            prethink_tx.as_ref(),
+                            Arc::new(move |id| local_grades.get(id).copied().unwrap_or(Grade::Unrated)),
+                            now_ms,
+                        );
+                        AsyncQueryOutcome::Rag(out)
+                    }
+                    AsyncQueryKind::Analytic { host, utterance } => {
+                        let epoch = rag_bg.next_ask_epoch();
+                        let brief = client
+                            .as_ref()
+                            .and_then(|c| PdBridge::query_analytic_with_client(c, &host, &utterance));
+                        AsyncQueryOutcome::Analytic { epoch, brief }
+                    }
+                };
+                if req.captured_privacy_epoch != pe_bg.load(Ordering::Acquire) {
+                    continue;
+                }
+                let _ = tx.send(AsyncQueryResult {
+                    captured_privacy_epoch: req.captured_privacy_epoch,
+                    outcome,
+                    meta: req.meta,
+                });
+            })
+            .expect("spawn zena-rag-worker");
+        Self {
+            rag,
+            privacy_epoch,
+            slot,
+            rx,
+            thread: Some(thread),
+        }
+    }
+
+    /// Enqueues a query in `< 0.1 ms` (latest-wins, cancelling any older in-flight ask epoch).
+    pub fn submit(&self, req: AsyncQueryRequest<M>) {
+        if req.captured_privacy_epoch != self.privacy_epoch.load(Ordering::Acquire) {
+            return;
+        }
+        // Cancel any in-flight `RagCoordinator::retrieve` polling loop immediately.
+        let _ = self.rag.next_ask_epoch();
+        if let Ok(mut guard) = self.slot.pending.lock() {
+            guard.1 = Some(req);
+            self.slot.cv.notify_one();
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<AsyncQueryResult<M>> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl<M: Send + 'static> Drop for AsyncQueryWorker<M> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.pending.lock() {
+            guard.0 = true;
+            guard.1 = None;
+            self.slot.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -2954,5 +3121,57 @@ mod tests {
         }];
         verdicts.apply_outcome_credit(&cands, 1, 60_000, false, &mut gate);
         assert_eq!(verdicts.records["wiki-note-1"].wins, 1);
+    }
+
+    #[test]
+    fn a4_async_query_worker_does_not_block_reflex_loop_during_slow_deep_search() {
+        let ask_epoch = Arc::new(AtomicU64::new(0));
+        let privacy_epoch = Arc::new(AtomicU64::new(1));
+        let mirror = Arc::new(Mutex::new(LocalMirrorIndex::hashed()));
+        let deep = Arc::new(SlowDeepSearcher {
+            delay: Duration::from_millis(250),
+            payload: json!({
+                "matches": [{
+                    "id": "srv-slow-1",
+                    "cc": "eldenring.exe",
+                    "text": "느린 딥 검색 결과",
+                    "state": "stored",
+                    "score": 0.90,
+                    "verdict": { "tier": "premium", "grade": 2 },
+                }]
+            }),
+        });
+        let mut rag = RagCoordinator::new(
+            ask_epoch,
+            privacy_epoch.clone(),
+            mirror,
+            Arc::new(Mutex::new(QuarantineLedger::new())),
+            Some(deep),
+        );
+        rag.soft_deadline = Duration::from_millis(180);
+        let worker = AsyncQueryWorker::<u32>::spawn(Arc::new(rag), None, None, privacy_epoch.clone());
+
+        let t0 = Instant::now();
+        worker.submit(AsyncQueryRequest {
+            captured_privacy_epoch: 1,
+            kind: AsyncQueryKind::Rag {
+                plan: plan("eldenring.exe", "느린 검색 테스트", None),
+                local_grades: HashMap::new(),
+                prethink_tx: None,
+                now_ms: 1_000,
+            },
+            meta: 42,
+        });
+        assert!(
+            t0.elapsed() < Duration::from_millis(25),
+            "AsyncQueryWorker::submit must not block the reflex loop: {:?}",
+            t0.elapsed()
+        );
+
+        // Privacy epoch bump mid-flight cancels/discards the stale RAG result.
+        std::thread::sleep(Duration::from_millis(20));
+        privacy_epoch.fetch_add(1, Ordering::AcqRel);
+        std::thread::sleep(Duration::from_millis(260));
+        assert!(worker.try_recv().is_none(), "stale pre-lock RAG outcome must be dropped");
     }
 }

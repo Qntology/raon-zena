@@ -297,6 +297,12 @@ impl PendingCoachHook {
         self.composing_ended_at = None;
     }
 
+    /// Clears any held tip on privacy lock (`A4 zeroize_and_hold`) so a pre-lock hint never
+    /// survives into or past a privacy epoch even when `poll` is paused during the lock.
+    pub fn abort_for_privacy(&mut self) {
+        self.clear();
+    }
+
     /// A new `CoachReady`: delivered now (`Some(.., Immediate)`), held in the slot or dropped (`None`).
     pub fn submit(&mut self, mut candidate: PendingCoach, sig: &InterruptSignals) -> Option<(PendingCoach, CoachDeliveryMode)> {
         let now = sig.now_ms;
@@ -1322,5 +1328,28 @@ mod tests {
             route_proactive_with_reflex(&c, CoachDeliveryMode::Immediate, &ev, true, 0, &fatigue, &compiler),
             ProactiveRoute::Lv3(_)
         ));
+    }
+
+    #[test]
+    fn a4_abort_for_privacy_clears_held_tip_so_unlock_never_replays_stale_coach() {
+        let mut hook = PendingCoachHook::new();
+        let held_sig = InterruptSignals {
+            now_ms: 1_000,
+            high_tension_combat: true,
+            ..Default::default()
+        };
+        assert!(hook.submit(coach(1_000, 1), &held_sig).is_none());
+        assert!(hook.is_pending());
+
+        hook.abort_for_privacy();
+        assert!(!hook.is_pending());
+        let unlocked_sig = InterruptSignals {
+            now_ms: 3_000,
+            ..Default::default()
+        };
+        assert!(
+            hook.poll("eldenring.exe", "screen-a", false, 1, &unlocked_sig).is_none(),
+            "held pre-lock tip must never leak after privacy unlock"
+        );
     }
 }

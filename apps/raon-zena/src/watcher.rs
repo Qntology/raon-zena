@@ -10,8 +10,8 @@
 use raon_vision::naflex::{patchify_frame_with, redact_rgb_for_naflex};
 use raon_vision::thumb::{LumaThumb, WakeRule};
 use raon_vision::{
-    Acceptance, AnchorBank, EpochWatch, LexiconAnchors, PassGuard, PerforationPolicy, ScreenConfig, ScreenEncoder,
-    WeightFormat,
+    Acceptance, AnchorBank, EpochWatch, LexiconAnchors, PassGuard, PerforationPolicy,
+    RollingPrivacyFrameRing, ScreenConfig, ScreenEncoder, WeightFormat, PRIVACY_RING_WINDOW_MS,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,10 +36,7 @@ pub struct ScreenFrame {
 impl ScreenFrame {
     /// Overwrites the pixels (volatile writes, so the zeroing is not optimised away before the free).
     fn wipe(&mut self) {
-        for b in self.rgb.iter_mut() {
-            // SAFETY: a valid, exclusive reference to an initialised byte.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        crate::capture::wipe_bytes(&mut self.rgb);
     }
 }
 
@@ -103,6 +100,47 @@ impl WatcherConfig {
     }
 }
 
+/// T1 (`no_sighted_feedforward`): computes visual trust α from unmasked NaFlex patch cells.
+/// `< 50%` unmasked (`valid_ratio < 0.50`) returns `0.0` (hard gate for non-privacy observations);
+/// `0.50..0.85` attenuates linearly; `>= 0.85` returns `1.0`.
+pub fn redacted_visual_trust_alpha(total_cells: usize, masked_cells: usize) -> f32 {
+    if total_cells == 0 {
+        return 0.0;
+    }
+    let valid_ratio = total_cells.saturating_sub(masked_cells) as f32 / total_cells as f32;
+    if valid_ratio < 0.50 {
+        0.0
+    } else if valid_ratio < 0.85 {
+        ((valid_ratio - 0.50) / 0.35).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Gates and attenuates non-privacy screen observations when heavy notification/mask redaction
+/// degrades reliable visual coverage. `VisionKind::Privacy` is never attenuated (`Privacy` always vetoes).
+pub fn gate_redacted_observation(
+    kind: VisionKind,
+    cos: f32,
+    score: f32,
+    floor: f32,
+    total_cells: usize,
+    masked_cells: usize,
+) -> Option<(f32, f32)> {
+    if kind == VisionKind::Privacy {
+        return Some((cos, score));
+    }
+    let alpha = redacted_visual_trust_alpha(total_cells, masked_cells);
+    if alpha <= 0.0 {
+        return None;
+    }
+    let scaled_cos = cos * alpha;
+    if scaled_cos < floor {
+        return None;
+    }
+    Some((scaled_cos, score * alpha))
+}
+
 /// Starts the watcher thread. It loads the vision tower first (and keeps it: it is the always-on part, ~0.4 B
 /// parameters), then waits for frames and dictionary updates.
 pub fn spawn(
@@ -153,12 +191,15 @@ pub fn spawn(
             let preprocess = raon_vision::preprocess_for(&cfg.model);
             let mut bank = AnchorBank::empty(scale, bias);
             let mut last_thumb: Option<LumaThumb> = None;
+            let mut privacy_ring = RollingPrivacyFrameRing::new(PRIVACY_RING_WINDOW_MS);
+            let ring_t0 = Instant::now();
             let mut seen_epoch = privacy_epoch.load(Ordering::Acquire);
             let mut warned = false;
             loop {
                 let cur_epoch = privacy_epoch.load(Ordering::Acquire);
                 if cur_epoch != seen_epoch {
                     seen_epoch = cur_epoch;
+                    privacy_ring.observe_privacy_epoch(cur_epoch);
                     if let Some(t) = &mut last_thumb {
                         t.wipe();
                     }
@@ -192,7 +233,10 @@ pub fn spawn(
                     }
                     continue;
                 }
-                if frame.captured_epoch != privacy_epoch.load(Ordering::Acquire) {
+                let cur_epoch = privacy_epoch.load(Ordering::Acquire);
+                if frame.captured_epoch != cur_epoch {
+                    seen_epoch = cur_epoch;
+                    privacy_ring.observe_privacy_epoch(cur_epoch);
                     if let Some(t) = &mut last_thumb {
                         t.wipe();
                     }
@@ -212,6 +256,12 @@ pub fn spawn(
                     )
                 };
                 let mut thumb = LumaThumb::from_rgb(&frame.rgb, frame.w, frame.h);
+                let luma_snapshot: Vec<u8> = thumb
+                    .values()
+                    .iter()
+                    .map(|v| v.clamp(0.0, 255.0).round() as u8)
+                    .collect();
+                privacy_ring.push_frame(ring_t0.elapsed().as_millis() as u64, luma_snapshot);
                 if !cfg.wake_rule.check(last_thumb.as_ref(), &thumb).wakes() {
                     thumb.wipe();
                     continue;
@@ -234,6 +284,7 @@ pub fn spawn(
                     Ok(Some(r)) => r,
                     Ok(None) => {
                         // Privacy lock interrupted the pass mid-flight: wipe every residue and emit nothing.
+                        privacy_ring.zeroize_all_on_epoch();
                         thumb.wipe();
                         if let Some(t) = &mut last_thumb {
                             t.wipe();
@@ -252,7 +303,24 @@ pub fn spawn(
                     last_thumb = Some(thumb);
                     continue;
                 };
+                let floor = match top.kind {
+                    VisionKind::Scene => cfg.accept.scene,
+                    VisionKind::Event => cfg.accept.event,
+                    VisionKind::Privacy => cfg.accept.privacy,
+                };
+                let Some((eff_cos, eff_score)) = gate_redacted_observation(
+                    top.kind,
+                    top.cos,
+                    top.score,
+                    floor,
+                    reading.report.cells,
+                    masked.len(),
+                ) else {
+                    last_thumb = Some(thumb);
+                    continue;
+                };
                 if top.kind == VisionKind::Privacy {
+                    privacy_ring.zeroize_all_on_epoch();
                     thumb.wipe();
                     if let Some(t) = &mut last_thumb {
                         t.wipe();
@@ -265,8 +333,8 @@ pub fn spawn(
                     key: top.key.clone(),
                     kind: top.kind,
                     link: top.link.clone(),
-                    score: top.score,
-                    cos: top.cos,
+                    score: eff_score,
+                    cos: eff_cos,
                     peak: reading.peak,
                     cooldown_s: top.cooldown_s,
                     encode_ms: reading.encode_ms,
@@ -313,5 +381,25 @@ mod tests {
             f.rgb.iter().all(|&b| b == 0),
             "what Drop does before the buffer is freed"
         );
+    }
+
+    #[test]
+    fn t1_redacted_visual_trust_alpha_gates_heavily_masked_frames_and_ring_zeroizes_on_epoch() {
+        assert_eq!(redacted_visual_trust_alpha(100, 60), 0.0);
+        let mid = redacted_visual_trust_alpha(100, 32); // valid = 0.68 -> ~0.514
+        assert!(mid > 0.45 && mid < 0.55, "{mid}");
+        assert_eq!(redacted_visual_trust_alpha(100, 10), 1.0);
+
+        // Heavily masked Scene/Event is gated out, while Privacy ALWAYS vetoes.
+        assert!(gate_redacted_observation(VisionKind::Scene, 0.14, 0.90, 0.08, 100, 60).is_none());
+        assert!(gate_redacted_observation(VisionKind::Privacy, 0.14, 0.90, 0.07, 100, 90).is_some());
+
+        // Rolling 5s privacy frame ring wipes all held snapshots on epoch bump.
+        let mut ring = RollingPrivacyFrameRing::new(PRIVACY_RING_WINDOW_MS);
+        ring.push_frame(1_000, vec![0xAA; 64]);
+        ring.push_frame(4_000, vec![0xBB; 64]);
+        assert_eq!(ring.held_bytes(), 128);
+        assert_eq!(ring.observe_privacy_epoch(1), 128);
+        assert!(ring.is_empty());
     }
 }
