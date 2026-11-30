@@ -180,6 +180,31 @@ impl ExposureLedger {
         self.entries.retain(|e| now_ms.saturating_sub(e.exposed_at_ms) <= ttl);
     }
 
+    /// Drops and zeroizes all screen-derived exposures captured at or after `cutoff_ms`
+    /// (`A4 zeroize_and_hold` 5 s rolling privacy wipe). Returns the number of entries removed.
+    pub fn purge_recent(&mut self, cutoff_ms: u64) -> usize {
+        use crate::ingress_guard::zeroize_string;
+        let mut removed = 0usize;
+        let drained: VecDeque<ExposedRecord> = self.entries.drain(..).collect();
+        for mut rec in drained {
+            if rec.exposed_at_ms >= cutoff_ms {
+                zeroize_string(&mut rec.record_id);
+                zeroize_string(&mut rec.cc);
+                zeroize_string(&mut rec.canonical_topic);
+                if let Some(to) = &mut rec.to {
+                    zeroize_string(to);
+                }
+                if let Some(grp) = &mut rec.exclusive_slot_group {
+                    zeroize_string(grp);
+                }
+                removed += 1;
+            } else {
+                self.entries.push_back(rec);
+            }
+        }
+        removed
+    }
+
     /// Exposures of the last `ttl_ms` in window `cc`.
     pub fn active_in_window(&mut self, cc: &str, now_ms: u64) -> Vec<ExposedRecord> {
         self.prune(now_ms);
@@ -286,5 +311,39 @@ mod tests {
         };
         small.record_delivered_turn(&slots(), "회피하고 항아리", |_, _| 0.0, 0);
         assert_eq!(small.len(), 1, "capped");
+    }
+
+    #[test]
+    fn a4_purge_recent_zeroes_and_drops_last_5s_exposures_while_keeping_older() {
+        let mut ledger = ExposureLedger::new();
+        ledger.insert(ExposedRecord {
+            record_id: "older-rec".into(),
+            cc: "eldenring.exe".into(),
+            to: None,
+            canonical_topic: "노드1".into(),
+            role: ExposureRole::RecommendedSolution,
+            w_spoken: 1.0,
+            exposed_at_ms: 10_000,
+            target_kind: ExposureTargetKind::RagRecord,
+            exclusive_slot_group: Some("tactics".into()),
+        });
+        ledger.insert(ExposedRecord {
+            record_id: "recent-rec".into(),
+            cc: "bank.example".into(),
+            to: Some("pw-field".into()),
+            canonical_topic: "최근 화면".into(),
+            role: ExposureRole::RecommendedSolution,
+            w_spoken: 1.0,
+            exposed_at_ms: 17_500,
+            target_kind: ExposureTargetKind::NavRegion,
+            exclusive_slot_group: Some("route".into()),
+        });
+        // Purge last 5_000 ms at now=20_000 => cutoff = 15_000.
+        assert_eq!(ledger.purge_recent(15_000), 1);
+        assert_eq!(ledger.len(), 1);
+        let remaining = ledger.active_in_window("eldenring.exe", 20_000);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].record_id, "older-rec");
+        assert!(ledger.active_in_window("bank.example", 20_000).is_empty());
     }
 }

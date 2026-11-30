@@ -4,6 +4,17 @@
 //! * `DxgiSource` (Windows) – DXGI Desktop Duplication of the primary output, read back and
 //!   decimated on the CPU. The zero-copy path (sharing the duplicated D3D11 texture with the
 //!   wgpu DX12 device and running `event_diff.wgsl` on it) is the next step; see docs/ARCHITECTURE.md.
+//!
+//! Privacy: a [`Frame`] is zeroed when dropped, and while the pipeline's `PrivacyStateMachine` is not in `Normal`
+//! the source is paused ([`FrameSource::set_paused`]) and reads no desktop pixels at all.
+
+/// Overwrites every byte with volatile writes, so the zeroing is not optimised away before the free.
+pub(crate) fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: a valid, exclusive reference to an initialised byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
 
 pub struct Frame {
     pub width: usize,
@@ -12,10 +23,28 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+impl Frame {
+    /// Zeroes the pixels and the buffer's spare capacity; the length is kept.
+    pub fn wipe(&mut self) {
+        wipe_bytes(&mut self.bgra);
+        for b in self.bgra.spare_capacity_mut() {
+            b.write(0);
+        }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 pub trait FrameSource: Send {
     /// Block until the next frame (or timeout); `None` when no new frame is available.
     fn next_frame(&mut self) -> anyhow::Result<Option<Frame>>;
     fn size(&self) -> (usize, usize);
+    /// While paused, wait out one tick but read no pixels; `next_frame` returns `Ok(None)`.
+    fn set_paused(&mut self, _paused: bool) {}
 }
 
 /// A dim background with a bright "monster" spiralling toward the centre and an occasional
@@ -24,17 +53,26 @@ pub struct SyntheticSource {
     pub w: usize,
     pub h: usize,
     t: u32,
+    paused: bool,
 }
 
 impl SyntheticSource {
     pub fn new(w: usize, h: usize) -> Self {
-        Self { w, h, t: 0 }
+        Self {
+            w,
+            h,
+            t: 0,
+            paused: false,
+        }
     }
 }
 
 impl FrameSource for SyntheticSource {
     fn next_frame(&mut self) -> anyhow::Result<Option<Frame>> {
         std::thread::sleep(std::time::Duration::from_millis(33));
+        if self.paused {
+            return Ok(None);
+        }
         self.t += 1;
         let (w, h) = (self.w, self.h);
         let mut f = vec![24u8; w * h * 4];
@@ -65,6 +103,9 @@ impl FrameSource for SyntheticSource {
     fn size(&self) -> (usize, usize) {
         (self.w, self.h)
     }
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
 }
 
 #[cfg(windows)]
@@ -90,6 +131,8 @@ mod dxgi {
         src_h: usize,
         /// Keep every `step`-th pixel in both axes (1080p / 4 → 480×270).
         step: usize,
+        /// Privacy lock: frames are still acquired and released (same pacing) but never copied or mapped.
+        paused: bool,
     }
 
     // The COM objects are only used from the capture thread that owns the source.
@@ -126,6 +169,7 @@ mod dxgi {
                     src_w: (r.right - r.left) as usize,
                     src_h: (r.bottom - r.top) as usize,
                     step: step.max(1),
+                    paused: false,
                 })
             }
         }
@@ -136,6 +180,16 @@ mod dxgi {
             (self.src_w / self.step, self.src_h / self.step)
         }
 
+        /// Entering the pause releases the CPU-readable staging copy of the last desktop frame. It is released, not
+        /// zeroed: a `D3D11_USAGE_STAGING` texture with read-only CPU access cannot be cleared. It is recreated on the
+        /// first frame after resume.
+        fn set_paused(&mut self, paused: bool) {
+            if paused && !self.paused {
+                self.staging = None;
+            }
+            self.paused = paused;
+        }
+
         fn next_frame(&mut self) -> Result<Option<Frame>> {
             unsafe {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -144,6 +198,11 @@ mod dxgi {
                     Ok(()) => {}
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
                     Err(e) => return Err(e.into()),
+                }
+                if self.paused {
+                    drop(res);
+                    self.dup.ReleaseFrame()?;
+                    return Ok(None);
                 }
                 let tex: ID3D11Texture2D = res.context("no frame resource")?.cast()?;
                 if self.staging.is_none() {
@@ -183,5 +242,38 @@ mod dxgi {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn frame_wipe_zeroes_every_byte_and_keeps_length() {
+        let mut f = Frame {
+            width: 16,
+            height: 9,
+            bgra: vec![200; 16 * 9 * 4],
+        };
+        f.wipe();
+        assert_eq!(f.bgra.len(), 16 * 9 * 4);
+        assert!(f.bgra.iter().all(|&b| b == 0), "every pixel byte is zeroed");
+    }
+
+    #[test]
+    fn a_paused_synthetic_source_reads_nothing_and_resumes() -> anyhow::Result<()> {
+        let mut s = SyntheticSource::new(32, 18);
+        s.set_paused(true);
+        let t = Instant::now();
+        for _ in 0..3 {
+            assert!(s.next_frame()?.is_none(), "a paused source returns no pixels");
+        }
+        assert!(t.elapsed() >= Duration::from_millis(99), "the pause still waits out each tick");
+        s.set_paused(false);
+        let f = s.next_frame()?.expect("frames come back after resume");
+        assert_eq!((f.width, f.height, f.bgra.len()), (32, 18, 32 * 18 * 4));
+        Ok(())
     }
 }

@@ -48,6 +48,9 @@ pub trait JobHandler: Send + 'static {
     fn delta(&mut self, _job: &LlmJob, _text: &str) {}
     /// The whole completion (empty when generation or loading failed).
     fn done(&mut self, job: LlmJob, text: String);
+    /// The job went stale while it was generating (ask epoch or privacy lock), so no `done` follows; drop any
+    /// partial state so the next job starts clean.
+    fn cancelled(&mut self, _job: LlmJob) {}
 }
 
 /// A handler that only wants the finished completion.
@@ -233,6 +236,41 @@ pub struct LlmJob {
     /// Generation epoch (`0` means unscoped). When non-zero and behind `ask_epoch`, generation
     /// is skipped or its remaining deltas are discarded cleanly (CR-06 / PS-12).
     pub epoch: u64,
+    /// The privacy epoch a screen-originated job (proximity or proactive coaching) was built under; the job goes
+    /// stale as soon as a privacy lock starts. `None` is a BlindAssist answer or another job not tied to the
+    /// screen, which a lock does not stop.
+    pub privacy: Option<PrivacyWatch>,
+}
+
+/// The privacy epoch a screen-originated job was built under; it goes stale when a privacy lock starts
+/// (zena-core `window.rs`: while locked, "no screen reactions").
+#[derive(Clone)]
+pub struct PrivacyWatch {
+    epoch: Arc<AtomicU64>,
+    captured: u64,
+}
+
+impl PrivacyWatch {
+    pub fn capture(epoch: &Arc<AtomicU64>) -> Self {
+        Self {
+            epoch: epoch.clone(),
+            captured: epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// A privacy lock started after the job was built.
+    pub fn moved(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) != self.captured
+    }
+}
+
+impl LlmJob {
+    /// Still worth generating and showing: not superseded by a newer question (`epoch`, `0` = unscoped) and not
+    /// overtaken by a privacy lock (`privacy`).
+    pub fn is_current(&self, ask_epoch: &AtomicU64) -> bool {
+        (self.epoch == 0 || self.epoch == ask_epoch.load(Ordering::Acquire))
+            && !self.privacy.as_ref().is_some_and(PrivacyWatch::moved)
+    }
 }
 
 /// Loads a backend when it is first needed.
@@ -319,7 +357,7 @@ impl LlmWorker {
                             Err(_) => break,
                         },
                     };
-                    if job.epoch > 0 && job.epoch != ask_epoch.load(Ordering::Acquire) {
+                    if !job.is_current(&ask_epoch) {
                         continue;
                     }
                     if backend.is_none() {
@@ -338,7 +376,7 @@ impl LlmWorker {
                             }
                         }
                     }
-                    if job.epoch > 0 && job.epoch != ask_epoch.load(Ordering::Acquire) {
+                    if !job.is_current(&ask_epoch) {
                         continue;
                     }
                     let out = backend
@@ -348,14 +386,16 @@ impl LlmWorker {
                             &job.prompt,
                             &job.situation,
                             &mut |d| {
-                                if job.epoch == 0 || job.epoch == ask_epoch.load(Ordering::Acquire) {
+                                if job.is_current(&ask_epoch) {
                                     handler.delta(&job, d);
                                 }
                             },
-                            &|| job.epoch > 0 && job.epoch != ask_epoch.load(Ordering::Acquire),
+                            &|| !job.is_current(&ask_epoch),
                         );
-                    if job.epoch == 0 || job.epoch == ask_epoch.load(Ordering::Acquire) {
+                    if job.is_current(&ask_epoch) {
                         handler.done(job, out);
+                    } else {
+                        handler.cancelled(job);
                     }
                 }
             })
@@ -369,10 +409,133 @@ impl LlmWorker {
     }
 }
 
+/// Test backend that holds a completion half-way: it streams the template completion into its spoken line,
+/// reports the job's `user_query` on `started`, waits for `release`, then streams the rest unless the job was
+/// cancelled meanwhile, and reports on `cancelled` whether it saw the cancel.
+#[cfg(test)]
+pub(crate) struct GatedBackend {
+    pub started: std::sync::mpsc::Sender<Option<String>>,
+    pub release: Receiver<()>,
+    pub cancelled: std::sync::mpsc::Sender<bool>,
+}
+
+#[cfg(test)]
+impl LlmBackend for GatedBackend {
+    fn name(&self) -> &'static str {
+        "gated-stub"
+    }
+
+    fn generate(&mut self, prompt: &str, situation: &Situation, on_text: &mut dyn FnMut(&str)) -> String {
+        self.generate_cancellable(prompt, situation, on_text, &|| false)
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        _prompt: &str,
+        situation: &Situation,
+        on_text: &mut dyn FnMut(&str),
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> String {
+        let out = TemplateBackend::complete(situation);
+        // Stop one character into the spoken line, as a model cut off mid-sentence would.
+        const SPEECH: &str = "<parameter=speech_text>\n";
+        let cut = out
+            .find(SPEECH)
+            .map(|i| i + SPEECH.len())
+            .map(|s| s + out[s..].chars().next().map_or(0, char::len_utf8))
+            .unwrap_or(out.len());
+        on_text(&out[..cut]);
+        let _ = self.started.send(situation.user_query.clone());
+        let _ = self.release.recv_timeout(Duration::from_secs(3));
+        let cancelled = is_cancelled();
+        let _ = self.cancelled.send(cancelled);
+        if cancelled {
+            return out[..cut].to_string();
+        }
+        on_text(&out[cut..]);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use zena_core::tools::{parse_model_output, ToolCall};
+
+    /// Records what the worker hands the handler, in order.
+    struct Log(Arc<std::sync::Mutex<Vec<String>>>);
+    impl JobHandler for Log {
+        fn delta(&mut self, _job: &LlmJob, text: &str) {
+            self.0.lock().unwrap().push(format!("delta:{text}"));
+        }
+        fn done(&mut self, _job: LlmJob, _text: String) {
+            self.0.lock().unwrap().push("done".into());
+        }
+    }
+
+    #[test]
+    fn a_privacy_lock_stops_a_screen_job_mid_stream() {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled) = std::sync::mpsc::channel();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let w = LlmWorker::spawn(
+            Box::new(GatedBackend {
+                started: started_tx,
+                release: release_rx,
+                cancelled: cancelled_tx,
+            }),
+            Log(log.clone()),
+        );
+        let pe = Arc::new(AtomicU64::new(0));
+        let submit = |privacy: Option<PrivacyWatch>| {
+            let job = || LlmJob {
+                prompt: String::new(),
+                situation: Situation::default(),
+                level: zena_core::reaction::ReactionLevel::Lv3Coaching,
+                epoch: 0,
+                privacy: privacy.clone(),
+            };
+            for _ in 0..200 {
+                if w.try_submit(job()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("worker never free");
+        };
+
+        // A screen job (unscoped ask epoch, as proximity coaching is) built before the lock.
+        submit(Some(PrivacyWatch::capture(&pe)));
+        started.recv_timeout(Duration::from_secs(5)).expect("the job starts streaming");
+        pe.fetch_add(1, Ordering::AcqRel); // the lock starts mid-stream
+        release.send(()).unwrap();
+        assert!(cancelled.recv_timeout(Duration::from_secs(5)).unwrap(), "the backend is told to stop");
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let l = log.lock().unwrap();
+            assert_eq!(l.len(), 1, "only the delta before the lock is handed on, and no done: {l:?}");
+            assert!(l[0].starts_with("delta:"), "{l:?}");
+        }
+
+        // Control: a job not tied to the screen (BlindAssist) is not stopped by a privacy lock.
+        log.lock().unwrap().clear();
+        submit(None);
+        started.recv_timeout(Duration::from_secs(5)).expect("the job starts streaming");
+        pe.fetch_add(1, Ordering::AcqRel);
+        release.send(()).unwrap();
+        assert!(!cancelled.recv_timeout(Duration::from_secs(5)).unwrap(), "an unscoped job runs on");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !log.lock().unwrap().iter().any(|e| e == "done") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let l = log.lock().unwrap();
+        assert_eq!(l.len(), 3, "both deltas and done arrive: {l:?}");
+        let whole = TemplateBackend.generate("", &Situation::default(), &mut |_| {});
+        let streamed: String = l[..2].iter().map(|e| e.strip_prefix("delta:").expect("a delta")).collect();
+        assert_eq!(streamed, whole, "the two deltas add up to the whole completion");
+        assert_eq!(l[2], "done");
+    }
 
     #[test]
     fn stub_output_parses_with_the_real_parser() {
@@ -400,6 +563,7 @@ mod tests {
                 situation: Situation::default(),
                 level: zena_core::reaction::ReactionLevel::Lv3Coaching,
                 epoch: 0,
+                privacy: None,
             }) {
                 ok = true;
                 break;
@@ -434,6 +598,7 @@ mod tests {
                     situation: Situation::default(),
                     level: zena_core::reaction::ReactionLevel::Lv3Coaching,
                     epoch: 0,
+                    privacy: None,
                 }) {
                     return;
                 }

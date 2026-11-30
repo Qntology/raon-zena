@@ -20,8 +20,8 @@ pub mod speak;
 
 pub use credit::{
     adjust_run_for_feedback, attribute_and_update_duels, duel_for_item, outcome_gate, outperforms, record_demotion,
-    step_fault_mask, AttributionCandidate, AttributionReport, CandidateRelation, CreditShare, CreditTargetKind,
-    CrossTrialMemory, Exclusion, OutcomeGate, RivalFailure,
+    root_cause_step_fault_mask, step_fault_mask, AttributionCandidate, AttributionReport, CandidateRelation,
+    CreditShare, CreditTargetKind, CrossTrialMemory, Exclusion, OutcomeGate, RivalFailure,
 };
 pub use feedback::{
     apply_feedback_to_ledger, extract_pragmatic_feedback, extract_pragmatic_feedback_with, feedback_obs, manual_obs, mentioned_label,

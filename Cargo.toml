@@ -55,7 +55,7 @@ premium-discount-window = { git = "https://github.com/Qntology/premium-discount"
 premium-discount-relay = { git = "https://github.com/Qntology/premium-discount", rev = "7810fdc8c145fa7b5ca28d32d21f8528dddfb3b6" }
 premium-discount-quant = { git = "https://github.com/Qntology/premium-discount", rev = "7810fdc8c145fa7b5ca28d32d21f8528dddfb3b6" }
 # louis-vision Tier 1 screen vision (LogLumSensor, ROI tracker, NaFlex, SigLIP2 screen encoder, anchor bank, perforated pass)
-lv-screen = { git = "https://github.com/Qntology/louis-vision", rev = "a2dd50a682720c622db76450c003b3ffd6785644" }
+lv-screen = { git = "https://github.com/Qntology/louis-vision", rev = "807e45f19330ad46f095cea055a145e6e5079a75" }
 
 [profile.release]
 opt-level = 3

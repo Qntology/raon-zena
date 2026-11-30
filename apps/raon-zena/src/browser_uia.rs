@@ -13,7 +13,7 @@
 //! * Unavailable (`disabled` / sold-out) #1 targets are demoted for the current frame only while the
 //!   runner-up inherits `#1`; final payment buttons receive `CommitGuard` (`SlotDispatch::FocusOnly`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -27,13 +27,15 @@ use zena_core::brief::{
     is_commit_label, is_unavailable_label, prompt_label, SlotDispatch, WebChoice, WebCoachBrief,
 };
 use zena_core::reference::normalize_cc;
-use zena_sds::matrix::{double_center, exclusive_assign_by_score, ABSENT};
+use zena_sds::matrix::{double_center_guarded, exclusive_assign_adaptive, TieKind, ABSENT};
 
 /// Logical vector space identifier for multilingual UI label matching (`WA-09` & Phase 5 Part 3 Canonical Space).
 #[allow(dead_code)]
 pub const LABEL_SPACE_ID: &str = premium_discount_nav::LABEL_SPACE;
 /// Minimum raw score (`0.65*cos + 0.20*role + 0.15*ord`) before entering 1:1 assignment.
 pub const LABEL_MATCH_MIN: f32 = 0.72;
+/// Minimum top-1 vs top-2 margin on both columns and rows before abstaining (`A3 no_flat_assign` / E72).
+pub const MIN_LABEL_MATCH_MARGIN: f32 = 0.06;
 /// Elements with less than 35% visible area behind sticky headers/footers are clipped.
 pub const MIN_VISIBLE_RATIO: f32 = 0.35;
 
@@ -219,13 +221,18 @@ pub fn build_live_web_rows(
                 continue;
             }
             if let Some(&idx) = seen.get(&key) {
-                // 함정 플래그는 어느 한 소스라도 확정하면 보수적으로 유지
+                // 관측된 함정은 기존 우호적/중립 판정을 단조 강등한다 (A1 veto_monotone).
                 if row.is_friction_trap {
                     merged[idx].is_friction_trap = true;
+                    merged[idx].tier = Tier::Discount;
                 }
             } else {
+                let mut cloned = row.clone();
+                if cloned.is_friction_trap {
+                    cloned.tier = Tier::Discount;
+                }
                 seen.insert(key, merged.len());
-                merged.push(row.clone());
+                merged.push(cloned);
             }
         }
     }
@@ -453,16 +460,21 @@ pub struct WebAnalyticTierRow {
 pub struct TierProjection {
     /// Permanent anchor -> tier map (for `StickyNumberer`).
     pub tiers: HashMap<String, Tier>,
+    /// Anchors monotonically vetoed as `FrictionTrap` (`A1 veto_monotone`).
+    pub trap_anchors: HashSet<String>,
     /// Matched `(row_idx, region_idx, raw_score)` pairs (1:1).
     pub matches: Vec<(usize, usize, f32)>,
     /// First matched FrictionTrap's scrubbed label, if any.
     pub friction_trap_label: Option<String>,
+    /// Candidate `(row_idx, region_idx)` pairs deferred because of column- or row-side ties (`A3`).
+    pub deferred_ties: Vec<(usize, usize)>,
 }
 
 /// Projects `web_rows` onto `uia_regions` using `LABEL_SPACE` similarity:
 /// `score = 0.65 * cos(row.label, region.label) + 0.20 * role_eq + 0.15 * (1 - |ord_i - ord_j|)`.
-/// Applies `double_center` + `exclusive_assign_by_score` so translated labels ("Buy Now" ↔ "지금 구매")
-/// match 1:1 without stealing unrelated buttons.
+/// Applies `double_center_guarded` + `exclusive_assign_adaptive` (`TieKind::Decisive` gate) and a
+/// row-side margin guard so translated labels ("Buy Now" ↔ "지금 구매") match 1:1 while flat or
+/// twin-button ties abstain cleanly (`A3 no_flat_assign`).
 pub fn project_web_tiers_onto_uia(
     web_rows: &[WebAnalyticTierRow],
     uia_regions: &[UiaInteractiveRegion],
@@ -494,9 +506,39 @@ pub fn project_web_tiers_onto_uia(
         }
     }
 
-    // Double-center when we have >= 2 present rows/cols; otherwise assign directly on raw scores.
-    let centered = double_center(&raw);
-    let assignment = exclusive_assign_by_score(&centered, -0.5, 0.0);
+    // Guarded double-centering + adaptive noise-margin assignment (E72 / A3).
+    let centered = double_center_guarded(&raw);
+    let (assignment, diags) = exclusive_assign_adaptive(
+        &centered,
+        -0.5,
+        MIN_LABEL_MATCH_MARGIN,
+        |_, _, kind| kind == TieKind::Decisive,
+    );
+
+    let mut record_tie = |row_idx: usize, reg_idx: usize| {
+        if !out.deferred_ties.contains(&(row_idx, reg_idx)) {
+            out.deferred_ties.push((row_idx, reg_idx));
+        }
+    };
+    for d in &diags {
+        if !d.accepted {
+            record_tie(d.field, d.line);
+        }
+    }
+    // Two-row column ties are filtered by `margin_threshold` before `diags`; capture them here too.
+    for reg_idx in 0..n_reg {
+        let mut present: Vec<(usize, f32)> = raw
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (r[reg_idx] >= LABEL_MATCH_MIN).then_some((i, r[reg_idx])))
+            .collect();
+        if present.len() >= 2 {
+            present.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if present[0].1 - present[1].1 < MIN_LABEL_MATCH_MARGIN {
+                record_tie(present[0].0, reg_idx);
+            }
+        }
+    }
 
     for (row_idx, slot) in assignment.into_iter().enumerate() {
         let Some((reg_idx, _, _)) = slot else { continue };
@@ -504,9 +546,27 @@ pub fn project_web_tiers_onto_uia(
         if raw_score < LABEL_MATCH_MIN {
             continue;
         }
+        // Row-side ambiguity guard (e.g., 1 web row matching twin indistinguishable UIA controls).
+        let other_best_col = raw[row_idx]
+            .iter()
+            .enumerate()
+            .filter(|&(j, &v)| j != reg_idx && v >= LABEL_MATCH_MIN)
+            .map(|(_, &v)| v)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if other_best_col.is_finite() && (raw_score - other_best_col) < MIN_LABEL_MATCH_MARGIN {
+            record_tie(row_idx, reg_idx);
+            continue;
+        }
+
         let row = &web_rows[row_idx];
         let reg = &uia_regions[reg_idx];
-        out.tiers.insert(reg.anchor.clone(), row.tier);
+        let effective_tier = if row.is_friction_trap {
+            out.trap_anchors.insert(reg.anchor.clone());
+            Tier::Discount
+        } else {
+            row.tier
+        };
+        out.tiers.insert(reg.anchor.clone(), effective_tier);
         out.matches.push((row_idx, reg_idx, raw_score));
         if row.is_friction_trap && out.friction_trap_label.is_none() {
             out.friction_trap_label = Some(prompt_label(&reg.label));
@@ -606,12 +666,20 @@ pub fn build_web_nav_overlay(
     let visible = clip_sticky_occluders(&snapshot.regions);
     let projection = project_web_tiers_onto_uia(web_rows, &visible, label_similarity);
     for (anchor, tier) in &projection.tiers {
-        permanent_tiers.insert(anchor.clone(), *tier);
+        let enforced = if projection.trap_anchors.contains(anchor) {
+            Tier::Discount
+        } else {
+            *tier
+        };
+        permanent_tiers.insert(anchor.clone(), enforced);
     }
 
     // Build runtime-adjusted tiers for this frame ONLY: unavailable items are demoted below available
     // verified alternatives without mutating `permanent_tiers`.
     let mut frame_tiers = permanent_tiers.clone();
+    for anchor in &projection.trap_anchors {
+        frame_tiers.insert(anchor.clone(), Tier::Discount);
+    }
     let mut unavailable_by_anchor: HashMap<String, bool> = HashMap::new();
     for reg in &visible {
         let unavail = !reg.enabled || is_unavailable_label(&reg.label);
@@ -649,7 +717,11 @@ pub fn build_web_nav_overlay(
             .get(&region.anchor)
             .copied()
             .unwrap_or(false);
-        let perm_verified = permanent_tiers.get(&region.anchor) == Some(&Tier::Premium);
+        let is_trap = projection.trap_anchors.contains(&region.anchor)
+            || tier == Some(Tier::Discount)
+            || permanent_tiers.get(&region.anchor) == Some(&Tier::Discount);
+        let perm_verified =
+            !is_trap && permanent_tiers.get(&region.anchor) == Some(&Tier::Premium);
         let commit_guarded = is_commit_label(&region.name);
         badges.push(NavBadge {
             number: num,
@@ -665,6 +737,7 @@ pub fn build_web_nav_overlay(
             label: region.name.clone(),
             verified: perm_verified,
             disabled: unavailable,
+            is_trap,
         });
     }
 
@@ -1416,5 +1489,147 @@ mod tests {
         };
         assert_eq!(badge_shape_for(&trap_badge), BadgeShape::TriangleTrap);
         assert_eq!(badge_shape_for(&trap_badge).symbol(), "▲!");
+    }
+
+    #[test]
+    fn a3_flat_column_tie_abstains_instead_of_arbitrary_assign() {
+        let rows = vec![
+            WebAnalyticTierRow {
+                label: "옵션 A".into(),
+                role: Role::Button,
+                ordinal_norm: 0.0,
+                tier: Tier::Premium,
+                is_friction_trap: false,
+            },
+            WebAnalyticTierRow {
+                label: "옵션 B".into(),
+                role: Role::Button,
+                ordinal_norm: 0.0,
+                tier: Tier::Discount,
+                is_friction_trap: true,
+            },
+        ];
+        let regions = vec![UiaInteractiveRegion {
+            anchor: "uia:opt".into(),
+            label: "옵션".into(),
+            role: Role::Button,
+            rect: Rect::new(0.2, 0.2, 0.2, 0.08).unwrap(),
+            enabled: true,
+            sensitive: false,
+            is_sticky_chrome: false,
+        }];
+        let proj = project_web_tiers_onto_uia(&rows, &regions, |_, _| 0.88);
+        assert!(proj.tiers.is_empty(), "column tie must abstain: {:?}", proj.tiers);
+        assert!(proj.matches.is_empty());
+        assert!(!proj.deferred_ties.is_empty());
+    }
+
+    #[test]
+    fn a3_twin_buttons_row_tie_abstains_from_tagging_trap_or_premium() {
+        let rows = vec![WebAnalyticTierRow {
+            label: "확인".into(),
+            role: Role::Button,
+            ordinal_norm: 0.5,
+            tier: Tier::Premium,
+            is_friction_trap: false,
+        }];
+        let regions = vec![
+            UiaInteractiveRegion {
+                anchor: "uia:confirm-1".into(),
+                label: "확인".into(),
+                role: Role::Button,
+                rect: Rect::new(0.2, 0.2, 0.2, 0.08).unwrap(),
+                enabled: true,
+                sensitive: false,
+                is_sticky_chrome: false,
+            },
+            UiaInteractiveRegion {
+                anchor: "uia:confirm-2".into(),
+                label: "확인".into(),
+                role: Role::Button,
+                rect: Rect::new(0.2, 0.4, 0.2, 0.08).unwrap(),
+                enabled: true,
+                sensitive: false,
+                is_sticky_chrome: false,
+            },
+        ];
+        let proj = project_web_tiers_onto_uia(&rows, &regions, |a, b| if a == b { 1.0 } else { 0.0 });
+        assert!(proj.tiers.is_empty(), "twin buttons must abstain: {:?}", proj.tiers);
+        assert!(proj.matches.is_empty());
+        assert!(!proj.deferred_ties.is_empty());
+    }
+
+    #[test]
+    fn a1_observed_friction_trap_monotonically_vetoes_prior_premium_row() {
+        let local_prior = vec![WebAnalyticTierRow {
+            label: "자동 쿠폰".into(),
+            role: Role::Button,
+            ordinal_norm: 0.0,
+            tier: Tier::Premium,
+            is_friction_trap: false,
+        }];
+        let live_observed_trap = vec![WebAnalyticTierRow {
+            label: "자동 쿠폰".into(),
+            role: Role::Button,
+            ordinal_norm: 0.0,
+            tier: Tier::Neutral,
+            is_friction_trap: true,
+        }];
+        let alt_clean = vec![WebAnalyticTierRow {
+            label: "일반결제".into(),
+            role: Role::Button,
+            ordinal_norm: 1.0,
+            tier: Tier::Neutral,
+            is_friction_trap: false,
+        }];
+        let merged = build_live_web_rows(&local_prior, &live_observed_trap, &alt_clean);
+        let trap_row = merged.iter().find(|r| r.label == "자동 쿠폰").unwrap();
+        assert!(trap_row.is_friction_trap);
+        assert_eq!(trap_row.tier, Tier::Discount, "observed trap must demote prior Premium");
+
+        let snap = BrowserTabSnapshot::from_raw(
+            501,
+            "chrome.exe",
+            "Shop",
+            Some("https://shop.example.com/cart"),
+            None,
+            vec![
+                UiaInteractiveRegion {
+                    anchor: "uia:auto-coupon".into(),
+                    label: "자동 쿠폰".into(),
+                    role: Role::Button,
+                    rect: Rect::new(0.2, 0.2, 0.2, 0.08).unwrap(),
+                    enabled: true,
+                    sensitive: false,
+                    is_sticky_chrome: false,
+                },
+                UiaInteractiveRegion {
+                    anchor: "uia:normal-pay".into(),
+                    label: "일반결제".into(),
+                    role: Role::Button,
+                    rect: Rect::new(0.2, 0.4, 0.2, 0.08).unwrap(),
+                    enabled: true,
+                    sensitive: false,
+                    is_sticky_chrome: false,
+                },
+            ],
+            1_000,
+        );
+        let mut perm = HashMap::from([("uia:auto-coupon".to_string(), Tier::Premium)]);
+        let mut numberer = StickyNumberer::default();
+        let (_ov, brief) = build_web_nav_overlay(
+            &snap,
+            &merged,
+            &mut perm,
+            &mut numberer,
+            0,
+            None,
+            |a, b| if a == b { 1.0 } else { 0.0 },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(perm.get("uia:auto-coupon"), Some(&Tier::Discount));
+        assert_ne!(brief.primary.as_ref().map(|p| p.label.as_str()), Some("자동 쿠폰"));
+        assert_eq!(brief.primary.as_ref().map(|p| p.label.as_str()), Some("일반결제"));
     }
 }

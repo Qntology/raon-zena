@@ -16,18 +16,23 @@
 //!   `build_web_nav_overlay`, `WebCoachBrief` (`CommitGuard`), 11th MCP tool `pd_analytic` (`AnalyticBrief`).
 //! * **Scenario 6 (Privacy shield)**: `PrivacyStateMachine`, 500 ms `ZeroPixelProbe`, dormant
 //!   `GameOverlayUI.exe` filter, `PurgableSensor`, `IngressPiiScrubber` + checked BIP-39 seed guard,
-//!   and `BlindAssist` (`SessionContext.privacy_locked`).
+//!   and `BlindAssist` (`SessionContext.privacy_locked`). Capture is paused while the machine is not `Normal`
+//!   (`sync_capture_pause` before every `next_frame`), so the desktop is not read back during a lock. A lock also
+//!   stops screen-originated LLM lines (`PrivacyWatch`, `fence_privacy_epoch`) and pauses the browser badge pass,
+//!   while tab / `cc` tracking continues.
 
 use crate::browser_uia::{
-    build_web_nav_overlay, is_browser_exe, precompute_label_similarity, AsyncBrowserUiaWorker,
-    BrowserSessionTracker, NavBadge, NavBadgeOverlay, ScanRequest, TabTransition,
+    build_web_nav_overlay, is_browser_exe, precompute_label_similarity, AccessibleCommitGuardState,
+    AsyncBrowserUiaWorker, BrowserSessionTracker, CommitGuardStep, NavBadge, NavBadgeOverlay,
+    ScanRequest, TabTransition, UiaInteractiveRegion,
 };
 use crate::capture::FrameSource;
 use crate::lexicon::LexiconMsg;
-use crate::llm::{JobHandler, LlmJob, LlmWorker};
+use crate::llm::{JobHandler, LlmJob, LlmWorker, PrivacyWatch};
 use crate::pd_bridge::{
     default_quarantine_path, detect_seed_phrase_checked, filter_dormant_game_overlays,
-    topic_hash_id, DropOutcome, OverlaySyncView, PdBridge, RagOutcome,
+    topic_hash_id, AsyncQueryKind, AsyncQueryOutcome, AsyncQueryRequest, AsyncQueryWorker,
+    DropOutcome, OverlaySyncView, PdBridge, RagCoordinator, RagOutcome,
 };
 use crate::watcher::{ScreenFrame, ScreenObservation};
 use nlp_nms_router::{Caught, Hit, NlpNmsRouter, RouterInput};
@@ -35,7 +40,7 @@ use premium_discount_nav::{
     evaluate_privacy, payment_route, receipt_finish_page, BehaviorParams, Event as NavEvent,
     FrictionAlertStage, FrictionBaselines, LiveEpisodeWindow, PrivacyProbeInput, PrivacyShield,
     PrivacyStateMachine, PrivacyTrigger, Signal as NavSignal, StickyNumberer, SurfaceSignature,
-    ZeroPixelProbe,
+    ZeroPixelProbe, PRIVACY_PURGE_MS,
 };
 use premium_discount_schema::envelope;
 use raon_vision::naflex::bgra_to_rgb;
@@ -43,7 +48,7 @@ use raon_vision::{extract_rois, LogLumSensor, PurgableSensor, RoiTracker};
 use premium_discount_window::{
     assess_surfaces, foreground_window, visible_windows_intersecting, PxRect,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
@@ -62,6 +67,7 @@ use zena_core::cues::{cue, cue_for_reason, CuePlayer};
 use zena_core::exposure::{ExposureLedger, ExposureRole, ExposureTargetKind};
 use zena_core::geometry::{FlowDirection, ScreenGeometry};
 use zena_core::ingress_guard::{IngressPiiScrubber, IngressVerdict};
+use zena_core::loop_route::{plan_surface_switch, SurfaceDimension};
 use zena_core::nav_target::SpokenSlotLock;
 use zena_core::prompt::{build_fast_path_prompt, Dialogue, Situation};
 use zena_core::reaction::{Observation, ReactionLevel, ReactionRouter};
@@ -189,6 +195,8 @@ pub struct PipelineConfig {
     pub enable_host_probes: bool,
     /// Custom path for `quarantine_v1.json` (default `%LOCALAPPDATA%\RaonZena\sds\quarantine_v1.json`).
     pub quarantine_path: Option<PathBuf>,
+    /// Enable screen-reader pace adaptation (`calm_compass`, reading-time grace, extended speech lock).
+    pub screen_reader_mode: bool,
 }
 
 /// The natural-language router (`nlp_nms_router::router::Models`).
@@ -262,6 +270,7 @@ impl Default for PipelineConfig {
             consent_share_outcomes: false,
             enable_host_probes: false,
             quarantine_path: None,
+            screen_reader_mode: false,
         }
     }
 }
@@ -471,6 +480,338 @@ fn plain_line_cmd(line: &str, emotion: EmotionState, motion: BodyMotion, level: 
     }
 }
 
+/// Pauses the frame source whenever the privacy state machine does not allow capture (locked, grace probe or receipt
+/// guard), and resumes it once it does.
+fn sync_capture_pause(src: &mut dyn FrameSource, sm: &PrivacyStateMachine) {
+    src.set_paused(!sm.capture_allowed());
+}
+
+/// CLS layout-shift threshold (`snap_move > 0.12` -> E2 confirm hold).
+pub const CLS_SHIFT_HOLD_THRESHOLD: f32 = 0.12;
+
+/// Detects UIA/nav badge anchors whose normalized center displaced by more than `threshold`
+/// since the previous frame on the same screen (`A4 / E2 hold_confirm_after_shift`).
+pub fn detect_cls_shifted_anchors(
+    prev: &mut HashMap<(String, String), (f32, f32)>,
+    overlay: &NavBadgeOverlay,
+    threshold: f32,
+) -> HashSet<String> {
+    let screen = overlay
+        .screen_key
+        .as_deref()
+        .unwrap_or(&overlay.cc)
+        .to_string();
+    prev.retain(|(s, _), _| s == &screen);
+    let mut shifted = HashSet::new();
+    for b in &overlay.badges {
+        let (cx, cy) = b.rect.center();
+        let key = (screen.clone(), b.anchor.clone());
+        if let Some(&(px, py)) = prev.get(&key) {
+            if (cx - px).hypot(cy - py) > threshold {
+                shifted.insert(b.anchor.clone());
+            }
+        }
+        prev.insert(key, (cx, cy));
+    }
+    shifted
+}
+
+fn surface_dim_for(cc: &str, is_browser: bool) -> SurfaceDimension {
+    if is_browser {
+        SurfaceDimension::GpuFlat2D
+    } else if cc.to_ascii_lowercase().ends_with(".exe")
+        && !cc.eq_ignore_ascii_case("explorer.exe")
+        && !cc.eq_ignore_ascii_case("notepad.exe")
+    {
+        SurfaceDimension::True3D
+    } else {
+        SurfaceDimension::Fixed2D
+    }
+}
+
+fn visible_screen_chars(
+    overlay: Option<&NavBadgeOverlay>,
+    web_brief: Option<&WebCoachBrief>,
+) -> usize {
+    let badge_chars: usize = overlay
+        .map(|ov| ov.badges.iter().map(|b| b.label.chars().count()).sum())
+        .unwrap_or(0);
+    let brief_chars: usize = web_brief
+        .map(|w| {
+            w.primary
+                .as_ref()
+                .map(|p| p.label.chars().count())
+                .unwrap_or(0)
+                + w.friction_trap
+                    .as_ref()
+                    .map(|t| t.chars().count())
+                    .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    badge_chars + brief_chars
+}
+
+struct AsyncQueryMeta {
+    situation: Situation,
+    context: Vec<String>,
+    level: ReactionLevel,
+    reason: &'static str,
+    polar: Option<zena_core::Polar>,
+    overlay_snapshot: Option<NavBadgeOverlay>,
+    log_line: String,
+}
+
+struct CompanionSurfaceState {
+    active_cc: String,
+    active_screen_key: String,
+    active_surface: SurfaceSignature,
+    active_surface_dim: SurfaceDimension,
+    active_web_brief: Option<WebCoachBrief>,
+    active_course_brief: Option<CourseBrief>,
+    active_defeat_trap: Option<String>,
+    active_nav_overlay: Option<NavBadgeOverlay>,
+    last_screen: Option<(String, f32)>,
+    last_uia_regions: Vec<premium_discount_nav::Region>,
+    prev_badge_centers: HashMap<(String, String), (f32, f32)>,
+    shifted_anchors: HashSet<String>,
+    commit_guard: AccessibleCommitGuardState,
+}
+
+impl CompanionSurfaceState {
+    fn new(cc: &str, screen_key: &str) -> Self {
+        Self {
+            active_cc: cc.to_string(),
+            active_screen_key: screen_key.to_string(),
+            active_surface: SurfaceSignature::default(),
+            active_surface_dim: SurfaceDimension::Fixed2D,
+            active_web_brief: None,
+            active_course_brief: None,
+            active_defeat_trap: None,
+            active_nav_overlay: None,
+            last_screen: None,
+            last_uia_regions: Vec::new(),
+            prev_badge_centers: HashMap::new(),
+            shifted_anchors: HashSet::new(),
+            commit_guard: AccessibleCommitGuardState::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_privacy_lock(
+    surf: &mut CompanionSurfaceState,
+    pd_bridge: &PdBridge,
+    spoken_lock: &Mutex<SpokenSlotLock>,
+    sensor: &mut LogLumSensor,
+    tracker: &mut RoiTracker,
+    live_episode: &mut LiveEpisodeWindow,
+    exposure_ledger: &mut ExposureLedger,
+    coach_hook: &mut PendingCoachHook,
+    sticky_numberer: &mut StickyNumberer,
+    privacy_locked_since: &mut Option<u64>,
+    out: &mut Out<'_>,
+    proactive: &mut ProactiveTimer,
+    now: u64,
+) -> anyhow::Result<()> {
+    fence_privacy_epoch(&pd_bridge.rag, spoken_lock);
+    sensor.purge_privacy_residue();
+    tracker.purge_privacy_residue();
+    live_episode.begin_privacy_lock(now as i64);
+    exposure_ledger.purge_recent(now.saturating_sub(PRIVACY_PURGE_MS as u64));
+    coach_hook.abort_for_privacy();
+    surf.commit_guard.cancel();
+    surf.shifted_anchors.clear();
+    surf.prev_badge_centers.clear();
+    sticky_numberer.reset();
+    surf.active_web_brief = None;
+    surf.active_course_brief = None;
+    surf.active_nav_overlay = None;
+    surf.active_defeat_trap = None;
+    surf.last_screen = None;
+    surf.last_uia_regions.clear();
+    *privacy_locked_since = Some(now);
+    out.send(AvatarCmd::NavBadges(NavBadgeOverlay::default()), now, proactive)?;
+    out.send(AvatarCmd::ClearSpeech, now, proactive)?;
+    out.send(AvatarCmd::PrivacyLock { locked: true }, now, proactive)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_surface_switch(
+    surf: &mut CompanionSurfaceState,
+    next_cc: &str,
+    next_dim: SurfaceDimension,
+    pd_bridge: &mut PdBridge,
+    privacy_sm: &PrivacyStateMachine,
+    live_episode: &mut LiveEpisodeWindow,
+    sticky_numberer: &mut StickyNumberer,
+    out: &mut Out<'_>,
+    proactive: &mut ProactiveTimer,
+    now: u64,
+    wall_ms: i64,
+) -> anyhow::Result<bool> {
+    let linked = pd_bridge.trajectory.linked_ccs(next_cc, wall_ms);
+    let has_relay = linked.iter().any(|c| c == &surf.active_cc);
+    let eff = plan_surface_switch(
+        &surf.active_cc,
+        next_cc,
+        surf.active_surface_dim,
+        next_dim,
+        has_relay,
+    );
+    if !eff.changed {
+        return Ok(false);
+    }
+    if eff.close_prior_run {
+        let now_i64 = now as i64;
+        let to_wall = wall_ms - now_i64;
+        let frozen: Vec<(i64, i64)> = privacy_sm
+            .active_frozen_spans(now_i64)
+            .iter()
+            .map(|(a, b)| (a + to_wall, b + to_wall))
+            .collect();
+        let _ = pd_bridge.on_app_left(&frozen);
+    }
+    if eff.exempt_prior_exploration {
+        let _ = live_episode.flush_completed(&format!("switch:{next_cc}"), now as i64);
+    }
+    if eff.clear_screen_bound_state {
+        surf.active_web_brief = None;
+        surf.active_course_brief = None;
+        surf.active_nav_overlay = None;
+        surf.active_defeat_trap = None;
+        surf.last_uia_regions.clear();
+        surf.shifted_anchors.clear();
+        surf.prev_badge_centers.clear();
+        surf.commit_guard.cancel();
+        sticky_numberer.reset();
+        out.send(AvatarCmd::NavBadges(NavBadgeOverlay::default()), now, proactive)?;
+    }
+    surf.active_cc = next_cc.to_string();
+    surf.active_screen_key = format!("app:{next_cc}");
+    surf.active_surface_dim = next_dim;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_badge_pick(
+    number: u8,
+    commit_guarded: bool,
+    high_tension_combat: bool,
+    surf: &mut CompanionSurfaceState,
+    live_episode: &mut LiveEpisodeWindow,
+    pd_bridge: &mut PdBridge,
+    fatigue: &mut CoachingFatigueController,
+    exposure_ledger: &mut ExposureLedger,
+    out: &mut Out<'_>,
+    proactive: &mut ProactiveTimer,
+    now: u64,
+    wall_ms: i64,
+) -> anyhow::Result<bool> {
+    let now_i64 = now as i64;
+    live_episode.note_non_pointer_activity(now_i64);
+    let picked_badge = surf
+        .active_nav_overlay
+        .as_ref()
+        .and_then(|ov| ov.badges.iter().find(|b| b.number == number))
+        .cloned();
+
+    if let Some(ref b) = picked_badge {
+        if surf.shifted_anchors.remove(&b.anchor) {
+            surf.commit_guard.cancel();
+            out.send(
+                plain_line_cmd(
+                    &format!("방금 화면 배치가 크게 움직여서 {number}번 선택을 잠깐 멈췄어! 바뀐 위치 확인하고 다시 눌러 줘."),
+                    EmotionState::Surprised,
+                    BodyMotion::Flinch,
+                    ReactionLevel::Lv2Cached,
+                ),
+                now,
+                proactive,
+            )?;
+            return Ok(false);
+        }
+    }
+
+    if commit_guarded {
+        match surf.commit_guard.on_commit_slot_input(number, now) {
+            CommitGuardStep::FocusedAwaitingConfirm => {
+                out.send(
+                    plain_line_cmd(
+                        &format!("{number}번은 최종 결제 버튼이야! 금액이랑 배송지 확인하고 '결제 진행'이라고 말하거나 잠시 뒤 한 번 더 선택해 줘."),
+                        EmotionState::Focused,
+                        BodyMotion::LeanForwardPoint,
+                        ReactionLevel::Lv2Cached,
+                    ),
+                    now,
+                    proactive,
+                )?;
+                return Ok(false);
+            }
+            CommitGuardStep::BlockedTremorDoubleTap => {
+                out.send(
+                    plain_line_cmd(
+                        "너무 빠른 연속 입력이라 오작동 방지로 잠깐 막았어! 1초 뒤 천천히 다시 확인해 줘.",
+                        EmotionState::Focused,
+                        BodyMotion::Think,
+                        ReactionLevel::Lv2Cached,
+                    ),
+                    now,
+                    proactive,
+                )?;
+                return Ok(false);
+            }
+            CommitGuardStep::ConfirmedProceed => {
+                out.send(
+                    plain_line_cmd(
+                        &format!("{number}번 결제 안전 확인 완료! 최종 결제 버튼은 직접 눌러서 마무리해 줘."),
+                        EmotionState::Focused,
+                        BodyMotion::Nod,
+                        ReactionLevel::Lv2Cached,
+                    ),
+                    now,
+                    proactive,
+                )?;
+            }
+        }
+    }
+
+    live_episode.push_filtered(
+        NavEvent {
+            at_ms: now_i64,
+            signal: NavSignal::Picked,
+            anchor: Some(format!("#{number}")),
+        },
+        high_tension_combat,
+    );
+    if let Some(ov) = surf.active_nav_overlay.as_ref() {
+        if let Some(b) = picked_badge.as_ref() {
+            let labels: Vec<&str> = ov.badges.iter().map(|x| x.label.as_str()).collect();
+            let spread = |f: fn(&NavBadge) -> f32| {
+                let v: Vec<f32> = ov.badges.iter().map(f).collect();
+                v.iter().cloned().fold(f32::MIN, f32::max)
+                    - v.iter().cloned().fold(f32::MAX, f32::min)
+            };
+            let vertical = spread(|x| x.rect.center().0) < spread(|x| x.rect.center().1);
+            pd_bridge.on_badge_picked(
+                &surf.active_cc,
+                &surf.active_screen_key,
+                &b.anchor,
+                &b.label,
+                &labels,
+                vertical,
+                wall_ms,
+            );
+        }
+    }
+    if let Some(accepted) = fatigue.on_target_picked(&surf.active_cc, number, now) {
+        if let Some(exp) = accepted.exposure() {
+            exposure_ledger.insert(exp);
+        }
+    }
+    Ok(true)
+}
+
 pub fn run(
     mut src: Box<dyn FrameSource>,
     links: Links,
@@ -534,8 +875,17 @@ pub fn run(
     let mut sticky_numberer = StickyNumberer::default();
     let mut permanent_web_tiers: HashMap<String, Tier> = HashMap::new();
     let mut browser_tracker = BrowserSessionTracker::default();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut screen_reader_mode = cfg.screen_reader_mode;
+    if screen_reader_mode {
+        fatigue.set_screen_reader_mode(true);
+        if let Ok(mut sl) = spoken_lock.lock() {
+            sl.set_screen_reader_mode(true);
+        }
+    }
     #[cfg(windows)]
     if cfg.enable_host_probes && crate::win32::is_screen_reader_active() {
+        screen_reader_mode = true;
         fatigue.set_screen_reader_mode(true);
         if let Ok(mut sl) = spoken_lock.lock() {
             sl.set_screen_reader_mode(true);
@@ -544,16 +894,15 @@ pub fn run(
     let browser_worker = cfg
         .enable_host_probes
         .then(AsyncBrowserUiaWorker::spawn_platform);
+    let query_worker = AsyncQueryWorker::<AsyncQueryMeta>::spawn(
+        pd_bridge.rag.clone(),
+        pd_bridge.sync_loop.clone(),
+        pd_bridge.client.clone(),
+        privacy_epoch.clone(),
+    );
 
     let mut scene_link: Option<String> = None;
-    let mut active_cc = "desktop.local".to_string();
-    let mut active_screen_key = "screen:init".to_string();
-    let mut active_surface = SurfaceSignature::default();
-    let mut active_web_brief: Option<WebCoachBrief> = None;
-    let mut active_course_brief: Option<CourseBrief> = None;
-    let mut active_defeat_trap: Option<String> = None;
-    let mut active_nav_overlay: Option<NavBadgeOverlay> = None;
-    let mut last_screen: Option<(String, f32)> = None;
+    let mut surf = CompanionSurfaceState::new("desktop.local", "screen:init");
     let mut last_frame_sent: Option<u64> = None;
     let mut last_probe_ms = 0u64;
     let mut last_sync_push_ms = 0u64;
@@ -562,6 +911,7 @@ pub fn run(
     let mut last_victory_ms: Option<u64> = None;
     let mut defeat_shielded_until_ms = 0u64;
     let mut vision_privacy_hit = false;
+    let mut uia_sensitive_hit = false;
     let mut redact_zones: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut privacy_locked_since: Option<u64> = None;
     let mut user_typing = false;
@@ -585,6 +935,8 @@ pub fn run(
     );
 
     loop {
+        // Read the lock before capture (PD: step before capturing), covering every lock and grace path at once.
+        sync_capture_pause(src.as_mut(), &privacy_sm);
         // Static screen gives no frame; everything else still ticks.
         let frame = src.next_frame()?;
         if let Some(f) = &frame {
@@ -597,6 +949,7 @@ pub fn run(
         let wall_ms = unix_now_ms();
         let mut just_defeated = false;
         let mut progress_advanced = false;
+        let early_high_tension = session.tension(now) >= zena_core::coach::COMBAT_TENSION;
 
         // 1. Drain overlay UI actions (typing, dragging, drop notes, ▲/▼ pins, badge picks, shutdown).
         if let Some(rx) = &actions {
@@ -607,7 +960,7 @@ pub fn run(
                     OverlayAction::AvatarHidden(h) => avatar_hidden = h,
                     OverlayAction::DropNote { cc, to, text } => {
                         let target_cc = if cc.trim().is_empty() {
-                            active_cc.clone()
+                            surf.active_cc.clone()
                         } else {
                             cc
                         };
@@ -638,7 +991,7 @@ pub fn run(
                             }
                             DropOutcome::Enqueued { .. } => {
                                 let _ = pd_bridge.curate_cc(&target_cc, wall_ms);
-                                let view = pd_bridge.poll_overlay_view(Some(&active_cc), wall_ms);
+                                let view = pd_bridge.poll_overlay_view(Some(&surf.active_cc), wall_ms);
                                 out.send(AvatarCmd::SyncStatus(view), now, &mut proactive)?;
                                 out.send(
                                     plain_line_cmd(
@@ -654,70 +1007,48 @@ pub fn run(
                         }
                     }
                     OverlayAction::TogglePin { record_id, pin } => {
+                        live_episode.note_non_pointer_activity(now_i64);
                         let q = pd_bridge.rag.quarantine.lock().unwrap().clone();
                         let _ = pd_bridge.verdicts.toggle_pin(&record_id, pin, wall_ms, &q);
                         if pin == UserPin::Demoted {
                             fatigue.on_ignored_or_dismissed(true);
                         }
-                        let view = pd_bridge.poll_overlay_view(Some(&active_cc), wall_ms);
+                        let view = pd_bridge.poll_overlay_view(Some(&surf.active_cc), wall_ms);
                         out.send(AvatarCmd::SyncStatus(view), now, &mut proactive)?;
                     }
                     OverlayAction::AckRejections => {
+                        live_episode.note_non_pointer_activity(now_i64);
                         let _ = pd_bridge.ack_rejections();
-                        let view = pd_bridge.poll_overlay_view(Some(&active_cc), wall_ms);
+                        let view = pd_bridge.poll_overlay_view(Some(&surf.active_cc), wall_ms);
                         out.send(AvatarCmd::SyncStatus(view), now, &mut proactive)?;
                     }
                     OverlayAction::RefreshDrawer => {
+                        live_episode.note_non_pointer_activity(now_i64);
                         if let Some(sl) = &pd_bridge.sync_loop {
                             sl.request(false);
                         }
-                        let view = pd_bridge.poll_overlay_view(Some(&active_cc), wall_ms);
+                        let view = pd_bridge.poll_overlay_view(Some(&surf.active_cc), wall_ms);
                         out.send(AvatarCmd::SyncStatus(view), now, &mut proactive)?;
                     }
                     OverlayAction::BadgePicked {
                         number,
                         commit_guarded,
                     } => {
-                        if commit_guarded {
-                            // CommitGuard (WA-10): never auto-click final payment button!
-                            out.send(
-                                plain_line_cmd(
-                                    &format!("{number}번은 최종 결제 버튼이야! 금액이랑 배송지 먼저 확인하고 직접 눌러 줘."),
-                                    EmotionState::Focused,
-                                    BodyMotion::LeanForwardPoint,
-                                    ReactionLevel::Lv2Cached,
-                                ),
-                                now,
-                                &mut proactive,
-                            )?;
-                        } else {
+                        if process_badge_pick(
+                            number,
+                            commit_guarded,
+                            early_high_tension,
+                            &mut surf,
+                            &mut live_episode,
+                            &mut pd_bridge,
+                            &mut fatigue,
+                            &mut exposure_ledger,
+                            &mut out,
+                            &mut proactive,
+                            now,
+                            wall_ms,
+                        )? {
                             progress_advanced = true;
-                            live_episode.push_filtered(
-                                NavEvent {
-                                    at_ms: now_i64,
-                                    signal: NavSignal::Picked,
-                                    anchor: Some(format!("#{number}")),
-                                },
-                                false,
-                            );
-                            // the choice book (with the visible pool) and this run's checkpoint
-                            if let Some(ov) = active_nav_overlay.as_ref() {
-                                if let Some(b) = ov.badges.iter().find(|b| b.number == number) {
-                                    let labels: Vec<&str> = ov.badges.iter().map(|x| x.label.as_str()).collect();
-                                    let spread = |f: fn(&NavBadge) -> f32| {
-                                        let v: Vec<f32> = ov.badges.iter().map(f).collect();
-                                        v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)
-                                    };
-                                    let vertical = spread(|x| x.rect.center().0) < spread(|x| x.rect.center().1);
-                                    pd_bridge.on_badge_picked(&active_cc, &active_screen_key, &b.anchor, &b.label, &labels, vertical, wall_ms);
-                                }
-                            }
-                            if let Some(accepted) = fatigue.on_target_picked(&active_cc, number, now)
-                            {
-                                if let Some(exp) = accepted.exposure() {
-                                    exposure_ledger.insert(exp);
-                                }
-                            }
                         }
                     }
                     OverlayAction::DismissCoaching => {
@@ -749,7 +1080,7 @@ pub fn run(
         }
         if now.saturating_sub(last_sync_push_ms) >= 2_000 {
             last_sync_push_ms = now;
-            let view = pd_bridge.poll_overlay_view(Some(&active_cc), wall_ms);
+            let view = pd_bridge.poll_overlay_view(Some(&surf.active_cc), wall_ms);
             let _ = out.send(AvatarCmd::SyncStatus(view), now, &mut proactive);
         }
 
@@ -786,14 +1117,79 @@ pub fn run(
             }
         }
 
-        // 5. Async Browser UIA snapshot handling (Scenario 5 WA-09 / WA-10).
+        // 4b. Drain non-blocking background RAG / analytic results -> Lv3 submission (A4 reflex_gate).
+        while let Some(res) = query_worker.try_recv() {
+            let cur_p = privacy_epoch.load(Ordering::Acquire);
+            if res.captured_privacy_epoch != cur_p || !privacy_sm.capture_allowed() {
+                continue;
+            }
+            let AsyncQueryMeta {
+                mut situation,
+                mut context,
+                level,
+                reason,
+                polar,
+                overlay_snapshot,
+                log_line,
+            } = res.meta;
+            let job_epoch = match res.outcome {
+                AsyncQueryOutcome::Rag(RagOutcome::Ready { epoch, slots, .. }) => {
+                    if let Some(arbiter_line) =
+                        hybrid_arbiter_context_line(&slots, overlay_snapshot.as_ref())
+                    {
+                        context.push(arbiter_line);
+                    }
+                    if let Some(sess) = situation.session.as_mut() {
+                        sess.verdict_slots = slots;
+                    }
+                    epoch
+                }
+                AsyncQueryOutcome::Rag(RagOutcome::Cancelled { .. }) => continue,
+                AsyncQueryOutcome::Analytic { epoch, brief } => {
+                    if let Some(sess) = situation.session.as_mut() {
+                        sess.analytic = brief;
+                    }
+                    epoch
+                }
+            };
+            situation.context = context;
+            let prompt = build_fast_path_prompt(&situation);
+            eprintln!("[lv3] {log_line} (epoch {job_epoch})");
+            if !llm.try_submit(LlmJob {
+                prompt,
+                situation,
+                level,
+                epoch: job_epoch,
+                privacy: Some(PrivacyWatch::capture(&privacy_epoch)),
+            }) {
+                out.send(
+                    cached_cue(&mut cues, reason, polar, ReactionLevel::Lv2Cached),
+                    now,
+                    &mut proactive,
+                )?;
+            }
+        }
+
+        // 5. Async Browser UIA snapshot handling (Scenario 5 WA-09 / WA-10 + UIA sensitive tree veto).
         if let Some(worker) = &browser_worker {
             if let Some(snap) = worker.try_recv_latest() {
+                let raw_regions: Vec<premium_discount_nav::Region> = snap
+                    .regions
+                    .iter()
+                    .map(UiaInteractiveRegion::to_nav_region)
+                    .collect();
+                let snap_sensitive = raw_regions.iter().any(|r| r.sensitive);
+                surf.last_uia_regions = raw_regions;
                 match browser_tracker.observe(&snap) {
                     TabTransition::IncognitoBlocked => {
-                        active_web_brief = None;
-                        active_course_brief = None;
-                        active_nav_overlay = None;
+                        surf.last_uia_regions.clear();
+                        surf.commit_guard.cancel();
+                        surf.shifted_anchors.clear();
+                        surf.prev_badge_centers.clear();
+                        surf.active_web_brief = None;
+                        surf.active_course_brief = None;
+                        surf.active_nav_overlay = None;
+                        surf.active_defeat_trap = None;
                         sticky_numberer.reset();
                         let _ = out.send(
                             AvatarCmd::NavBadges(NavBadgeOverlay::default()),
@@ -803,63 +1199,116 @@ pub fn run(
                     }
                     TabTransition::PendingUrlResolution { .. } => {}
                     TabTransition::ActiveTab { cc, page_hash, .. } => {
-                        if active_cc != cc {
-                            // leaving an app / site: its checkpoints become a run in the on-device ZoneVault (privacy
-                            // lock spans out, moved from the probe clock to the wall clock the run's day is counted on)
-                            let to_wall = wall_ms - now_i64;
-                            let frozen: Vec<(i64, i64)> =
-                                privacy_sm.active_frozen_spans(now_i64).iter().map(|(a, b)| (a + to_wall, b + to_wall)).collect();
-                            let _ = pd_bridge.on_app_left(&frozen);
-                            active_cc = cc.clone();
+                        if surf.active_cc != cc
+                            && apply_surface_switch(
+                                &mut surf,
+                                &cc,
+                                SurfaceDimension::GpuFlat2D,
+                                &mut pd_bridge,
+                                &privacy_sm,
+                                &mut live_episode,
+                                &mut sticky_numberer,
+                                &mut out,
+                                &mut proactive,
+                                now,
+                                wall_ms,
+                            )?
+                        {
                             progress_advanced = true;
                         }
                         if let Some(ph) = &page_hash {
-                            if active_screen_key != *ph {
+                            if surf.active_screen_key != *ph {
                                 let done = live_episode.flush_completed(ph, now_i64);
                                 if let Some(done) = &done {
                                     friction_baselines.decide(
-                                        &active_cc,
-                                        &active_screen_key,
+                                        &surf.active_cc,
+                                        &surf.active_screen_key,
                                         None,
                                         done,
                                         &behavior_params,
                                     );
                                 }
                                 // the 1-hop outcome of the last badge pick, and the new screen as a checkpoint
-                                pd_bridge.on_screen_changed(&active_cc, &active_screen_key, done.as_ref(), ph, &behavior_params, wall_ms);
-                                active_screen_key = ph.clone();
+                                pd_bridge.on_screen_changed(
+                                    &surf.active_cc,
+                                    &surf.active_screen_key,
+                                    done.as_ref(),
+                                    ph,
+                                    &behavior_params,
+                                    wall_ms,
+                                );
+                                surf.active_screen_key = ph.clone();
+                                surf.commit_guard.cancel();
+                                surf.shifted_anchors.clear();
                             }
                         }
-                        let locked_mask = spoken_lock
-                            .lock()
-                            .map(|s| s.mask(now))
-                            .unwrap_or(0);
-                        let embedder = router.models.embedder.clone();
-                        // Phase 4 Part 3 + Phase 6 Part 3 (`CN2-55`, `CN2-78`):
-                        // 빈 `&[]` 대신 3-소스 병합 라이브 `WebAnalyticTierRow` 를 투입한다!
-                        let visible_labels: Vec<&str> = snap.regions.iter().map(|r| r.label.as_str()).collect();
-                        let live_web_rows = pd_bridge.live_web_rows_with_choices(&cc, &visible_labels, wall_ms);
-                        let label_sim =
-                            precompute_label_similarity(&embedder, &live_web_rows, &snap.regions);
-                        if let Some((badge_ov, web_brief)) = build_web_nav_overlay(
-                            &snap,
-                            &live_web_rows,
-                            &mut permanent_web_tiers,
-                            &mut sticky_numberer,
-                            locked_mask,
-                            None,
-                            label_sim,
-                            now_i64,
-                        ) {
-                            if let Ok(mut m) = pd_bridge.rag.mirror.lock() {
-                                for b in &badge_ov.badges {
-                                    m.register_label(&b.anchor, &b.label);
-                                }
+                        if snap_sensitive {
+                            uia_sensitive_hit = true;
+                            let probe = ZeroPixelProbe {
+                                now_ms: now_i64,
+                                active_cc: surf.active_cc.clone(),
+                                surface: surf.active_surface,
+                                unoccluded_trigger: Some(PrivacyTrigger::TreeSensitiveField),
+                                in_payment_flow: true,
+                                receipt_finish_page_hash: None,
+                            };
+                            let outcome = privacy_sm.step(&probe);
+                            if outcome.privacy_epoch_started {
+                                enter_privacy_lock(
+                                    &mut surf,
+                                    &pd_bridge,
+                                    &spoken_lock,
+                                    &mut sensor,
+                                    &mut tracker,
+                                    &mut live_episode,
+                                    &mut exposure_ledger,
+                                    &mut coach_hook,
+                                    &mut sticky_numberer,
+                                    &mut privacy_locked_since,
+                                    &mut out,
+                                    &mut proactive,
+                                    now,
+                                )?;
                             }
-                            active_course_brief = build_course_brief_from_overlay(&badge_ov);
-                            active_web_brief = Some(web_brief);
-                            active_nav_overlay = Some(badge_ov.clone());
-                            let _ = out.send(AvatarCmd::NavBadges(badge_ov), now, &mut proactive);
+                        } else if web_badges_allowed(&privacy_sm) {
+                            // No badges for a page read during a privacy lock; the tracking above keeps running.
+                            let locked_mask = spoken_lock
+                                .lock()
+                                .map(|s| s.mask(now))
+                                .unwrap_or(0);
+                            let embedder = router.models.embedder.clone();
+                            // Phase 4 Part 3 + Phase 6 Part 3 (`CN2-55`, `CN2-78`):
+                            // 빈 `&[]` 대신 3-소스 병합 라이브 `WebAnalyticTierRow` 를 투입한다!
+                            let visible_labels: Vec<&str> = snap.regions.iter().map(|r| r.label.as_str()).collect();
+                            let live_web_rows = pd_bridge.live_web_rows_with_choices(&cc, &visible_labels, wall_ms);
+                            let label_sim =
+                                precompute_label_similarity(&embedder, &live_web_rows, &snap.regions);
+                            if let Some((badge_ov, web_brief)) = build_web_nav_overlay(
+                                &snap,
+                                &live_web_rows,
+                                &mut permanent_web_tiers,
+                                &mut sticky_numberer,
+                                locked_mask,
+                                None,
+                                label_sim,
+                                now_i64,
+                            ) {
+                                if let Ok(mut m) = pd_bridge.rag.mirror.lock() {
+                                    for b in &badge_ov.badges {
+                                        m.register_label(&b.anchor, &b.label);
+                                    }
+                                }
+                                surf.shifted_anchors = detect_cls_shifted_anchors(
+                                    &mut surf.prev_badge_centers,
+                                    &badge_ov,
+                                    CLS_SHIFT_HOLD_THRESHOLD,
+                                );
+                                surf.active_course_brief =
+                                    build_course_brief_from_overlay(&badge_ov, screen_reader_mode);
+                                surf.active_web_brief = Some(web_brief);
+                                surf.active_nav_overlay = Some(badge_ov.clone());
+                                let _ = out.send(AvatarCmd::NavBadges(badge_ov), now, &mut proactive);
+                            }
                         }
                     }
                 }
@@ -867,7 +1316,8 @@ pub fn run(
         }
 
         // 6. Scenario 6: 500 ms ZeroPixelProbe + PrivacyStateMachine (replaces fixed 60 s timer).
-        let should_probe = now.saturating_sub(last_probe_ms) >= 500 || vision_privacy_hit;
+        let should_probe =
+            now.saturating_sub(last_probe_ms) >= 500 || vision_privacy_hit || uia_sensitive_hit;
         if should_probe {
             last_probe_ms = now;
             let mut probe_trigger = None;
@@ -892,7 +1342,7 @@ pub fn run(
                         .map(|c| c.cc)
                         .unwrap_or_else(|| normalize_cc(fg_exe));
                     let route_or_title = format!("{fg_exe}|{}", fg.title);
-                    active_surface = SurfaceSignature::new(fg.hwnd, &route_or_title);
+                    surf.active_surface = SurfaceSignature::new(fg.hwnd, &route_or_title);
                     if is_browser_exe(fg_exe) {
                         if let Some(worker) = &browser_worker {
                             if now.saturating_sub(last_uia_scan_ms) >= 1_000 {
@@ -905,10 +1355,23 @@ pub fn run(
                                 });
                             }
                         }
-                    } else if !fg_cc.is_empty() && active_cc != fg_cc {
-                        active_cc = fg_cc;
-                        active_web_brief = None;
-                        progress_advanced = true;
+                    } else if !fg_cc.is_empty() && surf.active_cc != fg_cc {
+                        let next_dim = surface_dim_for(&fg_cc, false);
+                        if apply_surface_switch(
+                            &mut surf,
+                            &fg_cc,
+                            next_dim,
+                            &mut pd_bridge,
+                            &privacy_sm,
+                            &mut live_episode,
+                            &mut sticky_numberer,
+                            &mut out,
+                            &mut proactive,
+                            now,
+                            wall_ms,
+                        )? {
+                            progress_advanced = true;
+                        }
                     }
                     in_pay_flow = payment_route(&fg.title);
                     receipt_hash = receipt_finish_page(&fg.title);
@@ -926,7 +1389,7 @@ pub fn run(
                     .as_ref()
                     .is_some_and(|w| detect_seed_phrase_checked(&w.title).is_some());
                 let shield = evaluate_privacy(&PrivacyProbeInput {
-                    regions: &[],
+                    regions: &surf.last_uia_regions,
                     os_capture_protected: surface_verdict.capture_protected(),
                     os_overlay_payment_detected: surface_verdict.overlay_payment(),
                     os_notification_zones: &notif_rects,
@@ -941,9 +1404,10 @@ pub fn run(
                     }
                     PrivacyShield::Clear => {}
                 }
-            } else if vision_privacy_hit {
+            } else if vision_privacy_hit || uia_sensitive_hit {
                 let shield = evaluate_privacy(&PrivacyProbeInput {
-                    vision_privacy_hit: true,
+                    regions: &surf.last_uia_regions,
+                    vision_privacy_hit,
                     ..Default::default()
                 });
                 probe_trigger = shield.trigger();
@@ -952,27 +1416,32 @@ pub fn run(
             redact_zones = new_redact_zones;
             let probe = ZeroPixelProbe {
                 now_ms: now_i64,
-                active_cc: active_cc.clone(),
-                surface: active_surface,
+                active_cc: surf.active_cc.clone(),
+                surface: surf.active_surface,
                 unoccluded_trigger: probe_trigger,
                 in_payment_flow: in_pay_flow,
                 receipt_finish_page_hash: receipt_hash,
             };
             let outcome = privacy_sm.step(&probe);
             vision_privacy_hit = false;
+            uia_sensitive_hit = false;
 
             if outcome.privacy_epoch_started {
-                let _ = pd_bridge.rag.bump_privacy_epoch();
-                sensor.purge_privacy_residue();
-                tracker.purge_privacy_residue();
-                live_episode.begin_privacy_lock(now_i64);
-                sticky_numberer.reset();
-                if let Ok(mut sl) = spoken_lock.lock() {
-                    sl.clear();
-                }
-                privacy_locked_since = Some(now);
-                out.send(AvatarCmd::ClearSpeech, now, &mut proactive)?;
-                out.send(AvatarCmd::PrivacyLock { locked: true }, now, &mut proactive)?;
+                enter_privacy_lock(
+                    &mut surf,
+                    &pd_bridge,
+                    &spoken_lock,
+                    &mut sensor,
+                    &mut tracker,
+                    &mut live_episode,
+                    &mut exposure_ledger,
+                    &mut coach_hook,
+                    &mut sticky_numberer,
+                    &mut privacy_locked_since,
+                    &mut out,
+                    &mut proactive,
+                    now,
+                )?;
             }
             if outcome.trigger_sensor_reprime {
                 sensor.purge_privacy_residue();
@@ -1009,29 +1478,36 @@ pub fn run(
                     // Immediately step the PrivacyStateMachine on VisionKind::Privacy!
                     let probe = ZeroPixelProbe {
                         now_ms: now_i64,
-                        active_cc: active_cc.clone(),
-                        surface: active_surface,
+                        active_cc: surf.active_cc.clone(),
+                        surface: surf.active_surface,
                         unoccluded_trigger: Some(PrivacyTrigger::VisionPrivacyDomain),
                         in_payment_flow: false,
                         receipt_finish_page_hash: None,
                     };
                     let outcome = privacy_sm.step(&probe);
                     if outcome.privacy_epoch_started {
-                        let _ = pd_bridge.rag.bump_privacy_epoch();
-                        sensor.purge_privacy_residue();
-                        tracker.purge_privacy_residue();
-                        live_episode.begin_privacy_lock(now_i64);
-                        sticky_numberer.reset();
-                        privacy_locked_since = Some(now);
-                        out.send(AvatarCmd::ClearSpeech, now, &mut proactive)?;
-                        out.send(AvatarCmd::PrivacyLock { locked: true }, now, &mut proactive)?;
+                        enter_privacy_lock(
+                            &mut surf,
+                            &pd_bridge,
+                            &spoken_lock,
+                            &mut sensor,
+                            &mut tracker,
+                            &mut live_episode,
+                            &mut exposure_ledger,
+                            &mut coach_hook,
+                            &mut sticky_numberer,
+                            &mut privacy_locked_since,
+                            &mut out,
+                            &mut proactive,
+                            now,
+                        )?;
                     }
                     continue;
                 }
                 if !privacy_sm.capture_allowed() {
                     continue;
                 }
-                last_screen = Some((o.key.clone(), o.score));
+                surf.last_screen = Some((o.key.clone(), o.score));
                 if o.kind == VisionKind::Scene {
                     let what = lexicon
                         .vision_node(&o.key)
@@ -1039,17 +1515,17 @@ pub fn run(
                         .unwrap_or_else(|| o.key.clone());
                     session.scene(&o.key, &what, now);
                     scene_link = Some(o.link.clone());
-                    if active_screen_key != o.key {
+                    if surf.active_screen_key != o.key {
                         if let Some(done) = live_episode.flush_completed(&o.key, now_i64) {
                             friction_baselines.decide(
-                                &active_cc,
-                                &active_screen_key,
+                                &surf.active_cc,
+                                &surf.active_screen_key,
                                 None,
                                 &done,
                                 &behavior_params,
                             );
                         }
-                        active_screen_key = o.key.clone();
+                        surf.active_screen_key = o.key.clone();
                         progress_advanced = true;
                     }
                 }
@@ -1069,11 +1545,11 @@ pub fn run(
                             }
                             let shielded = now <= defeat_shielded_until_ms;
                             if !shielded {
-                                if let Some(b) = active_nav_overlay.as_ref().and_then(|ov| ov.badges.first()) {
-                                    active_defeat_trap = Some(b.label.clone());
+                                if let Some(b) = surf.active_nav_overlay.as_ref().and_then(|ov| ov.badges.first()) {
+                                    surf.active_defeat_trap = Some(b.label.clone());
                                 }
                             }
-                            let linked_ccs = pd_bridge.trajectory.linked_ccs(&active_cc, wall_ms);
+                            let linked_ccs = pd_bridge.trajectory.linked_ccs(&surf.active_cc, wall_ms);
                             let cands = active_credit_candidates_meta(&mut exposure_ledger, &linked_ccs, now);
                             let outbound = pd_bridge.verdicts.apply_outcome_credit(
                                 &cands,
@@ -1089,8 +1565,8 @@ pub fn run(
                         "vision.game_victory" => {
                             session.victory(now);
                             last_victory_ms = Some(now);
-                            active_defeat_trap = None;
-                            let linked_ccs = pd_bridge.trajectory.linked_ccs(&active_cc, wall_ms);
+                            surf.active_defeat_trap = None;
+                            let linked_ccs = pd_bridge.trajectory.linked_ccs(&surf.active_cc, wall_ms);
                             let cands = active_credit_candidates_meta(&mut exposure_ledger, &linked_ccs, now);
                             let outbound = pd_bridge.verdicts.apply_outcome_credit(
                                 &cands,
@@ -1166,7 +1642,7 @@ pub fn run(
                 } => {
                     allow_lexicon_learn = allow;
                     // Promote recent ephemeral proactive offer into Dialogue if user responded within 45 s (PF-11).
-                    if let Some(promoted) = fatigue.on_user_utterance(&active_cc, now) {
+                    if let Some(promoted) = fatigue.on_user_utterance(&surf.active_cc, now) {
                         dialogue.push_turn(promoted);
                     }
                     inputs.push(RouterInput::Utterance {
@@ -1175,7 +1651,7 @@ pub fn run(
                     });
                 }
                 IngressVerdict::Clean(clean) => {
-                    if let Some(promoted) = fatigue.on_user_utterance(&active_cc, now) {
+                    if let Some(promoted) = fatigue.on_user_utterance(&surf.active_cc, now) {
                         dialogue.push_turn(promoted);
                     }
                     match speech_coalescer.push(&clean, now) {
@@ -1198,8 +1674,28 @@ pub fn run(
         }
         let user_spoke = !inputs.is_empty();
         if user_spoke {
+            live_episode.note_non_pointer_activity(now_i64);
             proactive.touch(now);
             session.affinity(0.01);
+            for inp in &inputs {
+                if let RouterInput::Utterance { text, .. } = inp {
+                    if let Some(confirmed_num) =
+                        surf.commit_guard.on_explicit_confirm_phrase(text, now)
+                    {
+                        progress_advanced = true;
+                        out.send(
+                            plain_line_cmd(
+                                &format!("{confirmed_num}번 결제 확인을 받았어! 최종 결제 버튼은 직접 눌러서 진행해 줘."),
+                                EmotionState::Focused,
+                                BodyMotion::Nod,
+                                ReactionLevel::Lv2Cached,
+                            ),
+                            now,
+                            &mut proactive,
+                        )?;
+                    }
+                }
+            }
         }
         for t in tracks.iter().filter(|t| t.age >= 1) {
             let label = match (t.flow, t.roi.polar.r) {
@@ -1230,7 +1726,7 @@ pub fn run(
                     .is_some_and(|t| now.saturating_sub(t) <= 15_000),
                 high_friction_burst: session.tension(now) >= 0.6,
             };
-            let active_exposed = exposure_ledger.active_in_window(&active_cc, now);
+            let active_exposed = exposure_ledger.active_in_window(&surf.active_cc, now);
             for fb in &routed.feedback {
                 let toks: Vec<FeedbackToken<'_>> = fb
                     .words
@@ -1247,7 +1743,7 @@ pub fn run(
                 let target_id = active_exposed
                     .last()
                     .map(|e| e.record_id.clone())
-                    .unwrap_or_else(|| active_cc.clone());
+                    .unwrap_or_else(|| surf.active_cc.clone());
                 if let Some(extracted) = pd_bridge.verdicts.apply_spoken_feedback(
                     &target_id,
                     &fb.utterance,
@@ -1273,7 +1769,7 @@ pub fn run(
                     .filter(|c| c.hit == Hit::Vector && c.score >= min)
                 {
                     let _ = tx.send(LexiconMsg::LearnSafe {
-                        cc: Some(active_cc.clone()),
+                        cc: Some(surf.active_cc.clone()),
                         key: c.key.clone(),
                         span: c.span.clone(),
                         session_id: format!("sess-{}", wall_ms / 1_800_000),
@@ -1378,36 +1874,130 @@ pub fn run(
                     }
                 }
                 ReactionLevel::Lv3Coaching => {
-                    let mut context = Vec::new();
                     let mut sess_ctx = session.snapshot(now);
-                    let mut job_epoch = 0u64;
 
                     if privacy_locked {
                         // BlindAssist (PS-12): answer text query only, zero screen pixels/verdicts.
                         sess_ctx.privacy_locked = true;
                         sess_ctx.scene = None;
-                        job_epoch = pd_bridge.rag.next_ask_epoch();
+                        let job_epoch = pd_bridge.rag.next_ask_epoch();
+                        let sit = Situation {
+                            event_label: None,
+                            polar: None,
+                            flow: None,
+                            hp_ratio: obs.hp_ratio,
+                            user_query: obs.user_query.clone(),
+                            context: Vec::new(),
+                            history: dialogue.turns(),
+                            session: Some(sess_ctx),
+                        };
+                        let prompt = build_fast_path_prompt(&sit);
+                        eprintln!(
+                            "[lv3] {}{} ({} remembered turns, epoch {job_epoch})",
+                            d.reason,
+                            query
+                                .as_ref()
+                                .map(|q| format!(
+                                    " → {} ({:?} {:.2} on '{}'): {}",
+                                    q.key, q.hit, q.score, q.span, q.utterance
+                                ))
+                                .unwrap_or_default(),
+                            sit.history.len()
+                        );
+                        if !llm.try_submit(LlmJob {
+                            prompt,
+                            situation: sit,
+                            level: d.level,
+                            epoch: job_epoch,
+                            // BlindAssist (built while locked) is not stopped by the lock; everything else is.
+                            privacy: None,
+                        }) {
+                            out.send(
+                                cached_cue(&mut cues, d.reason, obs.polar, ReactionLevel::Lv2Cached),
+                                now,
+                                &mut proactive,
+                            )?;
+                        }
                     } else if let Some(q) = &query {
-                        context = topic_context(q, &lexicon, last_screen.as_ref());
+                        let mut context = topic_context(q, &lexicon, surf.last_screen.as_ref());
                         let is_analytic = matches!(
                             &q.action,
                             Action::Ask { topic, .. } if topic == "analytic"
                         );
+                        if sess_ctx.web_coach.is_none() {
+                            sess_ctx.web_coach = surf.active_web_brief.clone();
+                        }
+                        if sess_ctx.course_brief.is_none() {
+                            sess_ctx.course_brief = surf.active_course_brief.clone();
+                        }
+                        // Phase 6 Part 3 (`CN2-80`): 같은 턴의 활성 코스 체크포인트를 "route" 슬롯으로 병행 등록
+                        if let Some(primary) = surf
+                            .active_nav_overlay
+                            .as_ref()
+                            .and_then(|ov| ov.badges.iter().find(|b| !b.unavailable))
+                        {
+                            let role = if primary.tier == Some(Tier::Discount) {
+                                ExposureRole::WarnedTrap
+                            } else {
+                                ExposureRole::RecommendedSolution
+                            };
+                            exposure_ledger.record_course_checkpoint(
+                                &primary.anchor,
+                                &surf.active_cc,
+                                Some(&primary.anchor),
+                                &primary.label,
+                                role,
+                                now,
+                            );
+                        }
+                        let base_sit = Situation {
+                            event_label: label,
+                            polar: obs.polar,
+                            flow: obs.flow,
+                            hp_ratio: obs.hp_ratio,
+                            user_query: obs.user_query.clone(),
+                            context: Vec::new(),
+                            history: dialogue.turns(),
+                            session: Some(sess_ctx),
+                        };
+                        let log_line = format!(
+                            "{} → {} ({:?} {:.2} on '{}'): {} ({} remembered turns)",
+                            d.reason,
+                            q.key,
+                            q.hit,
+                            q.score,
+                            q.span,
+                            q.utterance,
+                            base_sit.history.len()
+                        );
+                        let captured_p = privacy_epoch.load(Ordering::Acquire);
                         if is_analytic {
-                            if let Some(brief) = pd_bridge.query_analytic(&active_cc, &q.utterance) {
-                                sess_ctx.analytic = Some(brief);
-                            }
-                            job_epoch = pd_bridge.rag.next_ask_epoch();
+                            query_worker.submit(AsyncQueryRequest {
+                                captured_privacy_epoch: captured_p,
+                                kind: AsyncQueryKind::Analytic {
+                                    host: surf.active_cc.clone(),
+                                    utterance: q.utterance.clone(),
+                                },
+                                meta: AsyncQueryMeta {
+                                    situation: base_sit,
+                                    context,
+                                    level: d.level,
+                                    reason: d.reason,
+                                    polar: obs.polar,
+                                    overlay_snapshot: surf.active_nav_overlay.clone(),
+                                    log_line,
+                                },
+                            });
                         } else {
                             // Phase 6 Part 3 (`CN2-78`): 활성 배지 오버레이에서 checkpoint_to · focused 를 직접 주입!
                             let screen_snap = build_screen_anchor_snapshot(
-                                &active_cc,
-                                &active_screen_key,
-                                last_screen
+                                &surf.active_cc,
+                                &surf.active_screen_key,
+                                surf.last_screen
                                     .as_ref()
                                     .and_then(|(k, _)| lexicon.vision_node(k))
                                     .map(|v| v.semantic.as_str()),
-                                active_nav_overlay.as_ref(),
+                                surf.active_nav_overlay.as_ref(),
                                 now,
                             );
                             let extracted: Vec<String> = (!q.span.trim().is_empty())
@@ -1436,104 +2026,58 @@ pub fn run(
                                     (id, g)
                                 })
                                 .collect();
-                            match pd_bridge.rag.retrieve(
-                                &plan,
-                                pd_bridge.sync_loop.as_ref(),
-                                Some(&out_tx),
-                                Arc::new(move |id| {
-                                    local_grades
-                                        .get(id)
-                                        .copied()
-                                        .unwrap_or(zena_core::claims::Grade::Unrated)
-                                }),
+                            query_worker.submit(AsyncQueryRequest {
+                                captured_privacy_epoch: captured_p,
+                                kind: AsyncQueryKind::Rag {
+                                    plan,
+                                    local_grades,
+                                    prethink_tx: Some(out_tx.clone()),
+                                    now_ms: now,
+                                },
+                                meta: AsyncQueryMeta {
+                                    situation: base_sit,
+                                    context,
+                                    level: d.level,
+                                    reason: d.reason,
+                                    polar: obs.polar,
+                                    overlay_snapshot: surf.active_nav_overlay.clone(),
+                                    log_line,
+                                },
+                            });
+                        }
+                    } else {
+                        // Screen-originated Lv3 event (no user query / no RAG wait): dispatch immediately.
+                        let sit = Situation {
+                            event_label: label,
+                            polar: obs.polar,
+                            flow: obs.flow,
+                            hp_ratio: obs.hp_ratio,
+                            user_query: None,
+                            context: Vec::new(),
+                            history: dialogue.turns(),
+                            session: Some(sess_ctx),
+                        };
+                        let prompt = build_fast_path_prompt(&sit);
+                        eprintln!("[lv3] {} ({} remembered turns, epoch 0)", d.reason, sit.history.len());
+                        if !llm.try_submit(LlmJob {
+                            prompt,
+                            situation: sit,
+                            level: d.level,
+                            epoch: 0,
+                            privacy: Some(PrivacyWatch::capture(&privacy_epoch)),
+                        }) {
+                            out.send(
+                                cached_cue(&mut cues, d.reason, obs.polar, ReactionLevel::Lv2Cached),
                                 now,
-                            ) {
-                                RagOutcome::Ready {
-                                    epoch,
-                                    slots,
-                                    ..
-                                } => {
-                                    job_epoch = epoch;
-                                    // Phase 6 Part 3 (`CN2-79`): 하이브리드 RAG × 실시간 텔레메트리 중재 경고 주입
-                                    if let Some(arbiter_line) =
-                                        hybrid_arbiter_context_line(&slots, active_nav_overlay.as_ref())
-                                    {
-                                        context.push(arbiter_line);
-                                    }
-                                    sess_ctx.verdict_slots = slots;
-                                }
-                                RagOutcome::Cancelled { .. } => {
-                                    continue;
-                                }
-                            }
+                                &mut proactive,
+                            )?;
                         }
-                        if sess_ctx.web_coach.is_none() {
-                            sess_ctx.web_coach = active_web_brief.clone();
-                        }
-                        if sess_ctx.course_brief.is_none() {
-                            sess_ctx.course_brief = active_course_brief.clone();
-                        }
-                        // Phase 6 Part 3 (`CN2-80`): 같은 턴의 활성 코스 체크포인트를 "route" 슬롯으로 병행 등록
-                        if let Some(primary) = active_nav_overlay
-                            .as_ref()
-                            .and_then(|ov| ov.badges.iter().find(|b| !b.unavailable))
-                        {
-                            let role = if primary.tier == Some(Tier::Discount) {
-                                ExposureRole::WarnedTrap
-                            } else {
-                                ExposureRole::RecommendedSolution
-                            };
-                            exposure_ledger.record_course_checkpoint(
-                                &primary.anchor,
-                                &active_cc,
-                                Some(&primary.anchor),
-                                &primary.label,
-                                role,
-                                now,
-                            );
-                        }
-                    }
-
-                    let sit = Situation {
-                        event_label: if privacy_locked { None } else { label },
-                        polar: if privacy_locked { None } else { obs.polar },
-                        flow: if privacy_locked { None } else { obs.flow },
-                        hp_ratio: obs.hp_ratio,
-                        user_query: obs.user_query.clone(),
-                        context,
-                        history: dialogue.turns(),
-                        session: Some(sess_ctx),
-                    };
-                    let prompt = build_fast_path_prompt(&sit);
-                    eprintln!(
-                        "[lv3] {}{} ({} remembered turns, epoch {job_epoch})",
-                        d.reason,
-                        query
-                            .as_ref()
-                            .map(|q| format!(
-                                " → {} ({:?} {:.2} on '{}'): {}",
-                                q.key, q.hit, q.score, q.span, q.utterance
-                            ))
-                            .unwrap_or_default(),
-                        sit.history.len()
-                    );
-                    if !llm.try_submit(LlmJob {
-                        prompt,
-                        situation: sit,
-                        level: d.level,
-                        epoch: job_epoch,
-                    }) {
-                        out.send(
-                            cached_cue(&mut cues, d.reason, obs.polar, ReactionLevel::Lv2Cached),
-                            now,
-                            &mut proactive,
-                        )?;
                     }
                 }
             }
         }
 
-        // 12. Scenario 2: Live friction peek + 5-gate InterruptSignals + PendingCoachHook + ProactiveTimer::due_gated.
+        // 12. Scenario 2: Live friction peek (with reading grace) + 5-gate InterruptSignals + PendingCoachHook + ProactiveTimer::due_gated.
         let _ = fatigue.expire(now);
         let sig = InterruptSignals {
             now_ms: now,
@@ -1545,7 +2089,18 @@ pub fn run(
         };
 
         if !privacy_locked && fatigue.allows_proactive() {
-            let live_reading = live_episode.peek(&friction_baselines, now_i64, 0, &behavior_params);
+            let vis_chars = visible_screen_chars(
+                surf.active_nav_overlay.as_ref(),
+                surf.active_web_brief.as_ref(),
+            )
+            .max(if screen_reader_mode { 120 } else { 0 });
+            let live_reading = live_episode.peek_with_reading_grace(
+                &friction_baselines,
+                now_i64,
+                0,
+                vis_chars,
+                &behavior_params,
+            );
             match live_reading.stage {
                 FrictionAlertStage::PreWarm => {
                     pd_bridge.maybe_prewarm(now, privacy_locked, out.channel_busy(now));
@@ -1558,8 +2113,8 @@ pub fn run(
                         _ => "ghost_overrun",
                     };
                     let mut cand = PendingCoach::new(
-                        &active_cc,
-                        &active_screen_key,
+                        &surf.active_cc,
+                        &surf.active_screen_key,
                         live_reading.bottleneck_anchor.as_deref(),
                         reason_tag,
                         now,
@@ -1570,15 +2125,16 @@ pub fn run(
                         deliver_proactive_coach(
                             &ready,
                             mode,
-                            &active_nav_overlay,
-                            &active_web_brief,
-                            active_defeat_trap.as_deref(),
+                            &surf.active_nav_overlay,
+                            &surf.active_web_brief,
+                            surf.active_defeat_trap.as_deref(),
                             &reflex_compiler,
                             &mut fatigue,
                             &llm,
                             &mut session,
                             &dialogue,
                             &ask_epoch,
+                            &privacy_epoch,
                             &mut out,
                             &mut proactive,
                             now,
@@ -1588,8 +2144,8 @@ pub fn run(
                 FrictionAlertStage::Calm => {}
             }
             if let Some((released, mode)) = coach_hook.poll(
-                &active_cc,
-                &active_screen_key,
+                &surf.active_cc,
+                &surf.active_screen_key,
                 progress_advanced,
                 ask_epoch.load(Ordering::Acquire),
                 &sig,
@@ -1597,15 +2153,16 @@ pub fn run(
                 deliver_proactive_coach(
                     &released,
                     mode,
-                    &active_nav_overlay,
-                    &active_web_brief,
-                    active_defeat_trap.as_deref(),
+                    &surf.active_nav_overlay,
+                    &surf.active_web_brief,
+                    surf.active_defeat_trap.as_deref(),
                     &reflex_compiler,
                     &mut fatigue,
                     &llm,
                     &mut session,
                     &dialogue,
                     &ask_epoch,
+                    &privacy_epoch,
                     &mut out,
                     &mut proactive,
                     now,
@@ -1623,7 +2180,7 @@ pub fn run(
                     if let Some(cmd) = expressions.play(&key, &e, None, now, 0) {
                         if let Some(line) = cmd.speech() {
                             eprintln!("[proactive] {key}");
-                            fatigue.offer(EphemeralOffer::new(&active_cc, None, None, line, now));
+                            fatigue.offer(EphemeralOffer::new(&surf.active_cc, None, None, line, now));
                         }
                         out.send(cmd, now, &mut proactive)?;
                     }
@@ -1646,6 +2203,7 @@ fn deliver_proactive_coach(
     session: &mut SessionTracker,
     dialogue: &Dialogue,
     ask_epoch: &Arc<AtomicU64>,
+    privacy_epoch: &Arc<AtomicU64>,
     out: &mut Out<'_>,
     proactive: &mut ProactiveTimer,
     now: u64,
@@ -1689,6 +2247,7 @@ fn deliver_proactive_coach(
                 situation: sit,
                 level: ReactionLevel::Lv3Coaching,
                 epoch: cur_epoch,
+                privacy: Some(PrivacyWatch::capture(privacy_epoch)),
             }) {
                 let fallback = "잠깐 막혔어? 다른 경로도 한번 볼까?";
                 fatigue.offer(EphemeralOffer::new(
@@ -1759,11 +2318,15 @@ fn build_screen_anchor_snapshot(
 }
 
 /// Phase 6 Part 3 (`CN2-78`): 활성 배지 오버레이에서 `CourseBrief` 를 구축한다.
-fn build_course_brief_from_overlay(overlay: &NavBadgeOverlay) -> Option<CourseBrief> {
+/// `Tier::Discount` 함정은 제외하며(`A1`), `calm_compass` 로 스크린 리더 속도 압박을 억제한다(`T1/A2`).
+fn build_course_brief_from_overlay(
+    overlay: &NavBadgeOverlay,
+    calm_compass: bool,
+) -> Option<CourseBrief> {
     let primary = overlay
         .badges
         .iter()
-        .find(|b| !b.unavailable && !b.commit_guarded)?;
+        .find(|b| !b.unavailable && !b.commit_guarded && b.tier != Some(Tier::Discount))?;
     Some(CourseBrief {
         passed: 1,
         length: overlay.badges.len().max(1),
@@ -1773,6 +2336,7 @@ fn build_course_brief_from_overlay(overlay: &NavBadgeOverlay) -> Option<CourseBr
             direction_label: String::new(),
         },
         verdict_judged_premium: primary.tier == Some(Tier::Premium),
+        calm_compass,
         ..Default::default()
     })
 }
@@ -1934,36 +2498,41 @@ impl StreamToAvatar {
         }
     }
 
-    fn is_current(&self, epoch: u64) -> bool {
-        epoch == 0 || epoch == self.ask_epoch.load(Ordering::Acquire)
+    fn is_current(&self, job: &LlmJob) -> bool {
+        job.is_current(&self.ask_epoch)
     }
+}
 
-    fn emit(&self, events: Vec<StreamEvent>, level: ReactionLevel) {
-        for ev in events {
-            if let StreamEvent::Speech(ref t) = ev {
-                if let Ok(mut sl) = self.spoken_lock.lock() {
-                    sl.push_spoken(t);
-                }
-            }
-            if let Some(cmd) = event_cmd(ev, level) {
-                let _ = self.out.send(cmd);
-            }
+/// Sends a job's stream events. The caller holds the `spoken_lock` guard (`sl`) and checked the job is still
+/// current under it, so a [`fence_privacy_epoch`] either waits for these sends or makes the check fail: nothing
+/// of a stale job lands after the pipeline's `PrivacyLock`. `Sender::send` never blocks, so holding the guard
+/// here cannot deadlock.
+fn emit(out: &Sender<AvatarCmd>, sl: &mut SpokenSlotLock, events: Vec<StreamEvent>, level: ReactionLevel) {
+    for ev in events {
+        if let StreamEvent::Speech(ref t) = ev {
+            sl.push_spoken(t);
+        }
+        if let Some(cmd) = event_cmd(ev, level) {
+            let _ = out.send(cmd);
         }
     }
 }
 
 impl JobHandler for StreamToAvatar {
     fn delta(&mut self, job: &LlmJob, text: &str) {
-        if !self.is_current(job.epoch) {
+        let mut sl = self.spoken_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.is_current(job) {
             return;
         }
         self.streamed = true;
         let ev = self.stream.push(text);
-        self.emit(ev, job.level);
+        emit(&self.out, &mut sl, ev, job.level);
     }
 
     fn done(&mut self, job: LlmJob, text: String) {
-        if !self.is_current(job.epoch) {
+        let mut sl = self.spoken_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.is_current(&job) {
+            drop(sl);
             self.stream = ToolCallStream::new();
             self.streamed = false;
             return;
@@ -1974,7 +2543,8 @@ impl JobHandler for StreamToAvatar {
             self.stream.push(&text)
         };
         ev.extend(self.stream.finish());
-        self.emit(ev, job.level);
+        emit(&self.out, &mut sl, ev, job.level);
+        drop(sl);
         if let Some(tx) = &self.replies {
             let slots = job
                 .situation
@@ -1992,6 +2562,26 @@ impl JobHandler for StreamToAvatar {
         self.stream = ToolCallStream::new();
         self.streamed = false;
     }
+
+    fn cancelled(&mut self, _job: LlmJob) {
+        // The half-parsed tool call of a stopped line must not swallow the next answer's text.
+        self.stream = ToolCallStream::new();
+        self.streamed = false;
+    }
+}
+
+/// Starts a privacy epoch and fences the LLM stream against it: the epoch moves first, then the `spoken_lock`
+/// guard is taken, so an emission already under way finishes before this returns (and before the caller sends
+/// `PrivacyLock`), and every later one sees a stale job. The spoken numbers are dropped with it.
+fn fence_privacy_epoch(rag: &RagCoordinator, spoken_lock: &Mutex<SpokenSlotLock>) {
+    let _ = rag.bump_privacy_epoch();
+    spoken_lock.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+/// The browser badge pass (badges, label mirroring, `NavBadges`) runs only while capture is allowed; tab and
+/// `cc` tracking keep running during a lock so the bridge settles against the right app.
+fn web_badges_allowed(sm: &PrivacyStateMachine) -> bool {
+    sm.capture_allowed()
 }
 
 #[cfg(test)]
@@ -2034,6 +2624,7 @@ mod tests {
             situation: sit.clone(),
             level: ReactionLevel::Lv3Coaching,
             epoch: 0,
+            privacy: None,
         };
         while !w.try_submit(job()) {
             std::thread::sleep(Duration::from_millis(5));
@@ -2413,6 +3004,410 @@ mod tests {
         );
     }
 
+    /// Records every `set_paused` call.
+    struct Rec(Vec<bool>);
+    impl FrameSource for Rec {
+        fn next_frame(&mut self) -> anyhow::Result<Option<crate::capture::Frame>> {
+            Ok(None)
+        }
+        fn size(&self) -> (usize, usize) {
+            (160, 90)
+        }
+        fn set_paused(&mut self, paused: bool) {
+            self.0.push(paused);
+        }
+    }
+
+    #[test]
+    fn sync_capture_pause_follows_the_privacy_state_machine() {
+        // PD ps09 B: a 3 s login with a tree-level sensitive field, then a full-screen game; resume lands at 6 s.
+        // (Not VisionPrivacyDomain: that trigger is pixel-only and never resumes on the same surface.)
+        let login = SurfaceSignature::new(0x4004, "bank.example/login");
+        let game = SurfaceSignature::new(0x3003, "Game");
+        let probe = |now_ms: i64, surface, trigger| ZeroPixelProbe {
+            now_ms,
+            active_cc: "shop.example".into(),
+            surface,
+            unoccluded_trigger: trigger,
+            in_payment_flow: false,
+            receipt_finish_page_hash: None,
+        };
+        let mut sm = PrivacyStateMachine::new();
+        let mut src = Rec(Vec::new());
+        sync_capture_pause(&mut src, &sm);
+        assert_eq!(src.0.last(), Some(&false), "capture runs before any lock");
+        let mut reprimed_at = Vec::new();
+        for t in (0..=8_000).step_by(500) {
+            let o = if t <= 2_500 {
+                sm.step(&probe(t, login, Some(PrivacyTrigger::TreeSensitiveField)))
+            } else {
+                sm.step(&probe(t, game, None))
+            };
+            if o.trigger_sensor_reprime {
+                reprimed_at.push(t);
+            }
+            sync_capture_pause(&mut src, &sm);
+            assert_eq!(
+                src.0.last(),
+                Some(&(t < 6_000)),
+                "at {t} ms the source is paused exactly while capture is not allowed"
+            );
+        }
+        assert_eq!(reprimed_at, [6_000]);
+    }
+
+    /// Delegates to a `SyntheticSource` (which honours the pause) and logs the pause flag of every capture call.
+    struct RecSource {
+        inner: crate::capture::SyntheticSource,
+        paused: bool,
+        log: Arc<Mutex<Vec<bool>>>,
+    }
+    impl FrameSource for RecSource {
+        fn next_frame(&mut self) -> anyhow::Result<Option<crate::capture::Frame>> {
+            self.log.lock().unwrap().push(self.paused);
+            self.inner.next_frame()
+        }
+        fn size(&self) -> (usize, usize) {
+            self.inner.size()
+        }
+        fn set_paused(&mut self, paused: bool) {
+            self.paused = paused;
+            self.inner.set_paused(paused);
+        }
+    }
+
+    #[test]
+    fn a_privacy_lock_stops_the_desktop_readback_within_one_tick() {
+        let (links, _utx, orx, scr_tx) =
+            links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let src = RecSource {
+            inner: crate::capture::SyntheticSource::new(160, 90),
+            paused: false,
+            log: log.clone(),
+        };
+        std::thread::spawn(move || run(Box::new(src), links, Lexicon::bundled(), PipelineConfig::default()));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let l = log.lock().unwrap();
+            assert!(l.len() >= 3, "the pipeline captures before any lock");
+            assert!(l.iter().all(|p| !p), "capture is not paused before the lock: {l:?}");
+        }
+
+        scr_tx
+            .send(ScreenObservation {
+                key: "vision.privacy_bank".into(),
+                kind: VisionKind::Privacy,
+                link: String::new(),
+                score: 0.95,
+                cos: 0.4,
+                peak: None,
+                cooldown_s: 60,
+                encode_ms: 1.0,
+                tokens: 1,
+                cells: 1,
+            })
+            .unwrap();
+        let mut locked_event = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !locked_event {
+            if let Ok(AvatarCmd::PrivacyLock { locked: true }) =
+                orx.recv_timeout(Duration::from_millis(80))
+            {
+                locked_event = true;
+            }
+        }
+        assert!(locked_event, "VisionKind::Privacy must emit PrivacyLock(true)");
+
+        // The lock tick's own capture already ran; every capture call after the lock was sent reads no pixels.
+        let n = log.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(200));
+        let l = log.lock().unwrap();
+        assert!(l.len() > n, "the loop keeps ticking during the lock");
+        assert!(
+            l[n..].iter().all(|&p| p),
+            "every capture after the lock is paused: {:?}",
+            &l[n..]
+        );
+    }
+
+    /// A [`crate::llm::GatedBackend`] worker streaming through `StreamToAvatar` into `out`; returns the worker and
+    /// the backend's `started`, `release` and `cancelled` ends.
+    fn gated_worker(
+        out: Sender<AvatarCmd>,
+        replies: Option<Sender<Reply>>,
+        ask_epoch: &Arc<AtomicU64>,
+        spoken_lock: &Arc<Mutex<SpokenSlotLock>>,
+    ) -> (LlmWorker, Receiver<Option<String>>, Sender<()>, Receiver<bool>) {
+        let (started_tx, started) = channel();
+        let (release, release_rx) = channel();
+        let (cancelled_tx, cancelled) = channel();
+        let w = LlmWorker::spawn_with_epoch(
+            Box::new(crate::llm::GatedBackend {
+                started: started_tx,
+                release: release_rx,
+                cancelled: cancelled_tx,
+            }),
+            StreamToAvatar::with_guards(out, replies, ask_epoch.clone(), spoken_lock.clone()),
+            ask_epoch.clone(),
+        );
+        (w, started, release, cancelled)
+    }
+
+    fn submit_job(w: &LlmWorker, job: impl Fn() -> LlmJob) {
+        for _ in 0..400 {
+            if w.try_submit(job()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("worker never free");
+    }
+
+    fn screen_job(privacy_epoch: &Arc<AtomicU64>) -> LlmJob {
+        LlmJob {
+            prompt: String::new(),
+            situation: Situation::default(),
+            level: ReactionLevel::Lv3Coaching,
+            epoch: 0,
+            privacy: Some(PrivacyWatch::capture(privacy_epoch)),
+        }
+    }
+
+    /// What a Lv3 line shows: a reaction, an expression or a sentence.
+    fn is_stream_cmd(c: &AvatarCmd) -> bool {
+        matches!(c, AvatarCmd::Act { .. } | AvatarCmd::Expression { .. } | AvatarCmd::Speak { .. })
+    }
+
+    fn privacy_observation() -> ScreenObservation {
+        ScreenObservation {
+            key: "vision.privacy_bank".into(),
+            kind: VisionKind::Privacy,
+            link: String::new(),
+            score: 0.95,
+            cos: 0.4,
+            peak: None,
+            cooldown_s: 60,
+            encode_ms: 1.0,
+            tokens: 1,
+            cells: 1,
+        }
+    }
+
+    /// Reads `orx` until `PrivacyLock { locked: true }` (within 3 s); returns everything read, the lock last.
+    fn until_locked(orx: &Receiver<AvatarCmd>) -> Vec<AvatarCmd> {
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Ok(c) = orx.recv_timeout(Duration::from_millis(50)) {
+                let locked = matches!(c, AvatarCmd::PrivacyLock { locked: true });
+                seen.push(c);
+                if locked {
+                    return seen;
+                }
+            }
+        }
+        panic!("no PrivacyLock(true) within 3 s");
+    }
+
+    #[test]
+    fn a_privacy_fence_orders_every_stream_command_before_the_lock() {
+        let (otx, orx) = channel();
+        let ask = Arc::new(AtomicU64::new(0));
+        let pe = Arc::new(AtomicU64::new(0));
+        let sl = Arc::new(Mutex::new(SpokenSlotLock::default()));
+        let coord = RagCoordinator::new(
+            ask.clone(),
+            pe.clone(),
+            Arc::new(Mutex::new(crate::pd_bridge::LocalMirrorIndex::hashed())),
+            Arc::new(Mutex::new(premium_discount_relay::QuarantineLedger::new())),
+            None,
+        );
+        let (w, started, release, cancelled) = gated_worker(otx.clone(), None, &ask, &sl);
+        submit_job(&w, || screen_job(&pe));
+        started.recv_timeout(Duration::from_secs(5)).expect("the screen line starts");
+        sl.lock().unwrap().push_spoken("2번");
+        assert_ne!(sl.lock().unwrap().mask(0), 0);
+
+        // What the pipeline does on a lock edge: fence, then ClearSpeech / PrivacyLock on the same channel.
+        fence_privacy_epoch(&coord, &sl);
+        otx.send(AvatarCmd::ClearSpeech).unwrap();
+        otx.send(AvatarCmd::PrivacyLock { locked: true }).unwrap();
+        release.send(()).unwrap();
+        let was_cancelled = cancelled.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let cmds: Vec<AvatarCmd> = orx.try_iter().collect();
+        let lock_at = cmds
+            .iter()
+            .position(|c| matches!(c, AvatarCmd::PrivacyLock { locked: true }))
+            .expect("the lock was sent");
+        assert!(
+            !cmds[lock_at + 1..].iter().any(is_stream_cmd),
+            "nothing of the screen line after the lock: {cmds:?}"
+        );
+        assert!(was_cancelled, "the backend stops decoding");
+        assert_eq!(sl.lock().unwrap().mask(0), 0, "the spoken numbers are dropped with the lock");
+    }
+
+    #[test]
+    fn stream_to_avatar_checks_the_epoch_under_the_spoken_lock() {
+        let (otx, orx) = channel();
+        let ask = Arc::new(AtomicU64::new(0));
+        let pe = Arc::new(AtomicU64::new(0));
+        let sl = Arc::new(Mutex::new(SpokenSlotLock::default()));
+        let text = TemplateBackend.generate("", &Situation::default(), &mut |_| {});
+
+        // Control: an emission that is not raced shows the whole line.
+        let mut h = StreamToAvatar::with_guards(otx.clone(), None, ask.clone(), sl.clone());
+        h.delta(&screen_job(&pe), &text);
+        let shown: Vec<AvatarCmd> = orx.try_iter().collect();
+        assert!(shown.iter().any(is_stream_cmd), "the line is shown: {shown:?}");
+
+        // The pipeline's fence holds the guard while the epoch moves: a handler waiting on it must not emit.
+        let mut h = StreamToAvatar::with_guards(otx, None, ask, sl.clone());
+        let job = screen_job(&pe);
+        let guard = sl.lock().unwrap();
+        let t = std::thread::spawn(move || h.delta(&job, &text));
+        std::thread::sleep(Duration::from_millis(150));
+        pe.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        t.join().unwrap();
+        let after: Vec<AvatarCmd> = orx.try_iter().collect();
+        assert!(!after.iter().any(is_stream_cmd), "checked after the guard, so nothing is sent: {after:?}");
+    }
+
+    #[test]
+    fn screen_lv3_started_before_a_lock_says_nothing_after_it() {
+        let (otx, orx) = channel();
+        let (rtx, rrx) = channel();
+        let ask = Arc::new(AtomicU64::new(0));
+        let pe = Arc::new(AtomicU64::new(0));
+        let sl = Arc::new(Mutex::new(SpokenSlotLock::default()));
+        let (w, started, release, cancelled) = gated_worker(otx.clone(), Some(rtx), &ask, &sl);
+        let (mut links, _utx, _unused, scr_tx) = links(w);
+        links.out = otx;
+        links.ask_epoch = ask;
+        links.privacy_epoch = pe;
+        links.spoken_lock = sl;
+        let src = Box::new(crate::capture::SyntheticSource::new(160, 90));
+        std::thread::spawn(move || run(src, links, Lexicon::bundled(), PipelineConfig::default()));
+
+        // One spiral of the synthetic monster is 150 frames of ~33 ms; its close inward approach starts a Lv3 line.
+        let query = started
+            .recv_timeout(Duration::from_secs(12))
+            .expect("the close inward threat starts a Lv3 line");
+        assert_eq!(query, None, "the line is screen-originated, not a typed question");
+        scr_tx.send(privacy_observation()).unwrap();
+        until_locked(&orx);
+        release.send(()).unwrap();
+        let was_cancelled = cancelled.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut after = Vec::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(c) = orx.recv_timeout(Duration::from_millis(50)) {
+                after.push(c);
+            }
+        }
+        assert!(!after.iter().any(is_stream_cmd), "nothing is shown after the lock: {after:?}");
+        assert!(rrx.try_recv().is_err(), "the stopped line is not reported as a reply");
+        assert!(was_cancelled, "the lock stops the line");
+    }
+
+    #[test]
+    fn a_typed_question_during_the_lock_is_still_answered_on_screen() {
+        let (otx, orx) = channel();
+        let ask = Arc::new(AtomicU64::new(0));
+        let pe = Arc::new(AtomicU64::new(0));
+        let sl = Arc::new(Mutex::new(SpokenSlotLock::default()));
+        let w = LlmWorker::spawn_with_epoch(
+            Box::new(TemplateBackend),
+            StreamToAvatar::with_guards(otx.clone(), None, ask.clone(), sl.clone()),
+            ask.clone(),
+        );
+        let (mut links, utx, _unused, scr_tx) = links(w);
+        links.out = otx;
+        links.ask_epoch = ask;
+        links.privacy_epoch = pe;
+        links.spoken_lock = sl;
+        std::thread::spawn(move || {
+            run(Box::new(StaticScreen), links, Lexicon::bundled(), PipelineConfig::default())
+        });
+
+        scr_tx.send(privacy_observation()).unwrap();
+        until_locked(&orx);
+        utx.send("제나야 보스 패턴 어떻게 피해?".into()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut spoken = None;
+        while std::time::Instant::now() < deadline && spoken.is_none() {
+            if let Ok(AvatarCmd::Speak { text, .. }) = orx.recv_timeout(Duration::from_millis(50)) {
+                spoken = Some(text);
+            }
+        }
+        assert!(spoken.is_some(), "BlindAssist (PS-12) still speaks its answer during the lock");
+    }
+
+    #[test]
+    fn web_badges_are_refused_while_the_privacy_machine_is_locked() {
+        let mut sm = PrivacyStateMachine::new();
+        assert!(web_badges_allowed(&sm), "badges are drawn before any lock");
+        let o = sm.step(&ZeroPixelProbe {
+            now_ms: 0,
+            active_cc: "desktop.local".into(),
+            surface: SurfaceSignature::default(),
+            unoccluded_trigger: Some(PrivacyTrigger::VisionPrivacyDomain),
+            in_payment_flow: false,
+            receipt_finish_page_hash: None,
+        });
+        assert!(o.privacy_epoch_started);
+        assert!(!web_badges_allowed(&sm), "no badges for a page read during the lock");
+    }
+
+    #[test]
+    fn a_stopped_screen_line_does_not_bleed_into_the_next_answer() {
+        let (otx, _orx) = channel();
+        let (rtx, rrx) = channel();
+        let ask = Arc::new(AtomicU64::new(0));
+        let pe = Arc::new(AtomicU64::new(0));
+        let sl = Arc::new(Mutex::new(SpokenSlotLock::default()));
+        let (w, started, release, cancelled) = gated_worker(otx, Some(rtx), &ask, &sl);
+
+        // A screen line stopped half-way by a lock (its tool call is left open).
+        submit_job(&w, || screen_job(&pe));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        pe.fetch_add(1, Ordering::AcqRel);
+        release.send(()).unwrap();
+        assert!(cancelled.recv_timeout(Duration::from_secs(5)).unwrap());
+
+        // The typed question that follows (BlindAssist) is answered with its own line only.
+        let sit = Situation {
+            user_query: Some("보스 패턴 어떻게 피해?".into()),
+            ..Default::default()
+        };
+        let expected: Vec<String> = completion_to_cmds(
+            &TemplateBackend.generate("", &sit, &mut |_| {}),
+            ReactionLevel::Lv3Coaching,
+        )
+        .iter()
+        .filter_map(|c| c.speech().map(str::to_string))
+        .collect();
+        submit_job(&w, || LlmJob {
+            prompt: String::new(),
+            situation: sit.clone(),
+            level: ReactionLevel::Lv3Coaching,
+            epoch: 0,
+            privacy: None,
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        let reply = rrx.recv_timeout(Duration::from_secs(5)).expect("the answer is reported");
+        assert_eq!(reply.zena, expected.join(" "));
+    }
+
     #[test]
     fn cn278_pipeline_wires_live_web_rows_checkpoint_to_focused_and_course_brief() {
         use crate::browser_uia::NavBadge;
@@ -2442,9 +3437,12 @@ mod tests {
         );
         assert_eq!(snap.checkpoint_to.as_deref(), Some("0xcp-easypay"));
         assert_eq!(snap.focused.as_ref().and_then(|f| f.number), Some(1));
-        let brief = build_course_brief_from_overlay(&overlay).expect("course brief built from live overlay");
+        let brief = build_course_brief_from_overlay(&overlay, false).expect("course brief built from live overlay");
         assert!(brief.verdict_judged_premium);
         assert!(brief.to_prompt_lines()[1].contains("#1 '간편결제'"));
+
+        let calm = build_course_brief_from_overlay(&overlay, true).unwrap();
+        assert!(calm.calm_compass);
     }
 
     #[test]
@@ -2486,5 +3484,294 @@ mod tests {
         assert_eq!(verdicts.records["0xcp-right-ladder"].wins, 1);
         assert!((verdicts.records["rag-ice-jar"].obs[0].credit - 0.5).abs() < 1e-6);
         assert!((verdicts.records["0xcp-right-ladder"].obs[0].credit - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a4_e2_cls_shift_hold_blocks_displaced_badge_beyond_012() {
+        use crate::browser_uia::NavBadge;
+        use premium_discount_nav::Rect;
+        let mk_overlay = |rect_a: Rect, rect_b: Rect| NavBadgeOverlay {
+            cc: "shop.example.com".into(),
+            screen_key: Some("0xpage-cls".into()),
+            window_rect_px: None,
+            badges: vec![
+                NavBadge {
+                    number: 1,
+                    anchor: "uia:small-move".into(),
+                    label: "찜하기".into(),
+                    rect: rect_a,
+                    tier: Some(Tier::Neutral),
+                    commit_guarded: false,
+                    unavailable: false,
+                },
+                NavBadge {
+                    number: 2,
+                    anchor: "uia:big-jump".into(),
+                    label: "구매하기".into(),
+                    rect: rect_b,
+                    tier: Some(Tier::Premium),
+                    commit_guarded: false,
+                    unavailable: false,
+                },
+            ],
+            occluded_by_overlay: false,
+            primary_arrow_deg: None,
+        };
+        let mut prev = HashMap::new();
+        let initial = mk_overlay(
+            Rect::new(0.20, 0.20, 0.20, 0.08).unwrap(),
+            Rect::new(0.20, 0.40, 0.20, 0.08).unwrap(),
+        );
+        assert!(detect_cls_shifted_anchors(&mut prev, &initial, CLS_SHIFT_HOLD_THRESHOLD).is_empty());
+
+        // Badge 1 jitters 0.05 (allowed), Badge 2 jumps 0.22 below an ad banner (> 0.12 -> held!).
+        let shifted_ov = mk_overlay(
+            Rect::new(0.20, 0.25, 0.20, 0.08).unwrap(),
+            Rect::new(0.20, 0.62, 0.20, 0.08).unwrap(),
+        );
+        let shifted = detect_cls_shifted_anchors(&mut prev, &shifted_ov, CLS_SHIFT_HOLD_THRESHOLD);
+        assert!(!shifted.contains("uia:small-move"));
+        assert!(shifted.contains("uia:big-jump"));
+    }
+
+    #[test]
+    fn a4_uia_sensitive_field_triggers_tree_privacy_lock_and_wipes_stale_state() {
+        let mut sm = PrivacyStateMachine::new();
+        let uia_regions = vec![UiaInteractiveRegion {
+            anchor: "uia:pw".into(),
+            label: "비밀번호".into(),
+            role: premium_discount_nav::Role::Input,
+            rect: premium_discount_nav::Rect::new(0.3, 0.4, 0.4, 0.06).unwrap(),
+            enabled: true,
+            sensitive: true,
+            is_sticky_chrome: false,
+        }
+        .to_nav_region()];
+        let shield = evaluate_privacy(&PrivacyProbeInput {
+            regions: &uia_regions,
+            ..Default::default()
+        });
+        assert_eq!(shield, PrivacyShield::FullLockdown(PrivacyTrigger::TreeSensitiveField));
+        let outcome = sm.step(&ZeroPixelProbe {
+            now_ms: 1_000,
+            active_cc: "bank.example".into(),
+            surface: SurfaceSignature::default(),
+            unoccluded_trigger: shield.trigger(),
+            in_payment_flow: true,
+            receipt_finish_page_hash: None,
+        });
+        assert!(outcome.privacy_epoch_started);
+
+        let ask_epoch = Arc::new(AtomicU64::new(0));
+        let privacy_epoch = Arc::new(AtomicU64::new(0));
+        let coord = RagCoordinator::new(
+            ask_epoch,
+            privacy_epoch.clone(),
+            Arc::new(Mutex::new(crate::pd_bridge::LocalMirrorIndex::hashed())),
+            Arc::new(Mutex::new(premium_discount_relay::QuarantineLedger::new())),
+            None,
+        );
+        let mut pd_bridge = PdBridge::new(
+            None,
+            nlp_nms_router::embed::SharedEmbedder::new(nlp_nms_router::embed::HashedNgramEmbedder::default()),
+            Arc::new(AtomicU64::new(0)),
+            privacy_epoch.clone(),
+            false,
+            std::env::temp_dir().join("zena_test_q_priv.json"),
+        );
+        pd_bridge.rag = Arc::new(coord);
+        let sl = Arc::new(Mutex::new(SpokenSlotLock::default()));
+        let mut sensor = LogLumSensor::new(64, 36, 0.15);
+        let mut tracker = RoiTracker::default();
+        let mut live_ep = LiveEpisodeWindow::new("bank.example", "0xpw", 0);
+        let mut ledger = ExposureLedger::new();
+        ledger.insert(zena_core::exposure::ExposedRecord {
+            record_id: "recent-page-tip".into(),
+            cc: "bank.example".into(),
+            to: None,
+            canonical_topic: "pw".into(),
+            role: ExposureRole::RecommendedSolution,
+            w_spoken: 1.0,
+            exposed_at_ms: 900,
+            target_kind: ExposureTargetKind::NavRegion,
+            exclusive_slot_group: Some("route".into()),
+        });
+        let mut hook = PendingCoachHook::new();
+        hook.submit(
+            PendingCoach::new("bank.example", "0xpw", None, "retried", 500, 0),
+            &InterruptSignals {
+                now_ms: 500,
+                high_tension_combat: true,
+                ..Default::default()
+            },
+        );
+        assert!(hook.is_pending());
+        let mut numberer = StickyNumberer::default();
+        let mut locked_since = None;
+        let (otx, orx) = channel();
+        let mut out = Out {
+            tx: &otx,
+            speaking_until_ms: 0,
+        };
+        let mut proactive = ProactiveTimer::new(90_000);
+        let mut surf = CompanionSurfaceState::new("bank.example", "0xpw");
+        surf.active_web_brief = Some(WebCoachBrief {
+            host: "bank.example".into(),
+            ..Default::default()
+        });
+        surf.active_defeat_trap = Some("old".into());
+        surf.last_uia_regions = uia_regions;
+
+        enter_privacy_lock(
+            &mut surf,
+            &pd_bridge,
+            &sl,
+            &mut sensor,
+            &mut tracker,
+            &mut live_ep,
+            &mut ledger,
+            &mut hook,
+            &mut numberer,
+            &mut locked_since,
+            &mut out,
+            &mut proactive,
+            1_000,
+        )
+        .unwrap();
+
+        assert!(surf.active_web_brief.is_none());
+        assert!(surf.active_defeat_trap.is_none());
+        assert!(surf.last_uia_regions.is_empty());
+        assert!(!hook.is_pending(), "held pre-lock coach must be wiped");
+        assert!(ledger.is_empty(), "exposures in last 5s must be purged");
+        let cmds: Vec<AvatarCmd> = orx.try_iter().collect();
+        assert!(cmds.iter().any(|c| matches!(c, AvatarCmd::NavBadges(ov) if ov.badges.is_empty())));
+        assert!(cmds.iter().any(|c| matches!(c, AvatarCmd::ClearSpeech)));
+        assert!(cmds.iter().any(|c| matches!(c, AvatarCmd::PrivacyLock { locked: true })));
+    }
+
+    #[test]
+    fn a4_commit_guard_blocks_tremor_double_tap_and_accepts_explicit_voice_confirm() {
+        use crate::browser_uia::NavBadge;
+        use premium_discount_nav::Rect;
+        let mut surf = CompanionSurfaceState::new("shop.example", "0xpay");
+        surf.active_nav_overlay = Some(NavBadgeOverlay {
+            cc: "shop.example".into(),
+            screen_key: Some("0xpay".into()),
+            window_rect_px: None,
+            badges: vec![NavBadge {
+                number: 3,
+                anchor: "uia:pay-btn".into(),
+                label: "결제하기".into(),
+                rect: Rect::new(0.2, 0.6, 0.2, 0.08).unwrap(),
+                tier: Some(Tier::Neutral),
+                commit_guarded: true,
+                unavailable: false,
+            }],
+            occluded_by_overlay: false,
+            primary_arrow_deg: None,
+        });
+        let mut live_ep = LiveEpisodeWindow::new("shop.example", "0xpay", 0);
+        let mut pd_bridge = PdBridge::new(
+            None,
+            nlp_nms_router::embed::SharedEmbedder::new(nlp_nms_router::embed::HashedNgramEmbedder::default()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            std::env::temp_dir().join("zena_test_q_cg.json"),
+        );
+        let mut fatigue = CoachingFatigueController::default();
+        let mut ledger = ExposureLedger::new();
+        let (otx, orx) = channel();
+        let mut out = Out {
+            tx: &otx,
+            speaking_until_ms: 0,
+        };
+        let mut proactive = ProactiveTimer::new(90_000);
+
+        // 1st press at t=1000ms focuses & prompts confirmation (does not complete).
+        assert!(!process_badge_pick(
+            3, true, false, &mut surf, &mut live_ep, &mut pd_bridge, &mut fatigue, &mut ledger, &mut out, &mut proactive, 1_000, 1_000
+        ).unwrap());
+        // Tremor double-tap at t=1250ms (< 800ms) is blocked!
+        assert!(!process_badge_pick(
+            3, true, false, &mut surf, &mut live_ep, &mut pd_bridge, &mut fatigue, &mut ledger, &mut out, &mut proactive, 1_250, 1_250
+        ).unwrap());
+        let msgs: Vec<String> = orx.try_iter().filter_map(|c| c.speech().map(str::to_string)).collect();
+        assert!(msgs[1].contains("연속 입력"), "{msgs:?}");
+        // Explicit voice phrase "결제 진행" confirms slot 3!
+        assert_eq!(surf.commit_guard.on_explicit_confirm_phrase("결제 진행", 2_000), Some(3));
+    }
+
+    #[test]
+    fn t3_surface_switch_browser_to_game_clears_badges_briefs_and_closes_prior_run() {
+        use crate::browser_uia::NavBadge;
+        use premium_discount_nav::Rect;
+        let mut surf = CompanionSurfaceState::new("amazon.com", "0xshop");
+        surf.active_surface_dim = SurfaceDimension::GpuFlat2D;
+        surf.active_web_brief = Some(WebCoachBrief {
+            host: "amazon.com".into(),
+            ..Default::default()
+        });
+        surf.active_course_brief = Some(CourseBrief::default());
+        surf.active_nav_overlay = Some(NavBadgeOverlay {
+            cc: "amazon.com".into(),
+            screen_key: Some("0xshop".into()),
+            window_rect_px: None,
+            badges: vec![NavBadge {
+                number: 1,
+                anchor: "uia:pay".into(),
+                label: "간편결제".into(),
+                rect: Rect::new(0.2, 0.2, 0.2, 0.08).unwrap(),
+                tier: Some(Tier::Premium),
+                commit_guarded: false,
+                unavailable: false,
+            }],
+            occluded_by_overlay: false,
+            primary_arrow_deg: None,
+        });
+        surf.active_defeat_trap = Some("chrome trap".into());
+
+        let mut pd_bridge = PdBridge::new(
+            None,
+            nlp_nms_router::embed::SharedEmbedder::new(nlp_nms_router::embed::HashedNgramEmbedder::default()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            std::env::temp_dir().join("zena_test_q_sw.json"),
+        );
+        let privacy_sm = PrivacyStateMachine::new();
+        let mut live_ep = LiveEpisodeWindow::new("amazon.com", "0xshop", 0);
+        let mut numberer = StickyNumberer::default();
+        let (otx, orx) = channel();
+        let mut out = Out {
+            tx: &otx,
+            speaking_until_ms: 0,
+        };
+        let mut proactive = ProactiveTimer::new(90_000);
+
+        let changed = apply_surface_switch(
+            &mut surf,
+            "eldenring.exe",
+            SurfaceDimension::True3D,
+            &mut pd_bridge,
+            &privacy_sm,
+            &mut live_ep,
+            &mut numberer,
+            &mut out,
+            &mut proactive,
+            5_000,
+            5_000,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(surf.active_cc, "eldenring.exe");
+        assert_eq!(surf.active_surface_dim, SurfaceDimension::True3D);
+        assert!(surf.active_web_brief.is_none());
+        assert!(surf.active_course_brief.is_none());
+        assert!(surf.active_nav_overlay.is_none());
+        assert!(surf.active_defeat_trap.is_none());
+        let cmds: Vec<AvatarCmd> = orx.try_iter().collect();
+        assert!(cmds.iter().any(|c| matches!(c, AvatarCmd::NavBadges(ov) if ov.badges.is_empty())));
     }
 }

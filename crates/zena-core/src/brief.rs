@@ -107,6 +107,9 @@ pub struct CourseBrief {
     pub local_shortcut_note: Option<String>,
     /// Phase 5 Part 1: 반감기 감쇠로 흐려진 과거 경로 회상(`FadedRecall`) 주석.
     pub faded_recall_note: Option<String>,
+    /// A2 pace fairness (`ρ_u > 1.0` for slower / assistive-tech personas): scales down positive
+    /// `vs_public_ms` overruns so slow users are not judged harshly against a `1.0x` sighted baseline.
+    pub pace_ratio: Option<f64>,
 }
 
 /// "내 최고와 동등" / "타인 평균보다 3.2초 빠름" with the 1-second dead band.
@@ -133,7 +136,13 @@ impl CourseBrief {
         if let Some(ms) = self.vs_best_ms {
             v.push(split_phrase("내 최고", ms));
         }
-        if let Some(ms) = self.vs_public_ms {
+        if let Some(raw_ms) = self.vs_public_ms {
+            let ms = match self.pace_ratio {
+                Some(rho) if rho.is_finite() && rho > 1.0 && raw_ms > 0 => {
+                    (raw_ms as f64 / rho).round() as i64
+                }
+                _ => raw_ms,
+            };
             v.push(split_phrase(self.public_ref.subject(), ms));
         }
         v
@@ -405,6 +414,8 @@ pub struct WebChoice {
     pub verified: bool,
     /// UIA `IsEnabled == false` or `aria-disabled="true"`.
     pub disabled: bool,
+    /// Observed / verified FrictionTrap: monotonically excluded from `primary` nomination (`A1 trap_avoided`).
+    pub is_trap: bool,
 }
 
 impl WebChoice {
@@ -448,7 +459,7 @@ impl WebCoachBrief {
         let commit_numbers: Vec<u8> = sorted.iter().filter(|c| is_commit_label(&c.label)).map(|c| c.number).collect();
         let primary = sorted
             .iter()
-            .find(|c| !is_commit_label(&c.label) && !c.unavailable())
+            .find(|c| !is_commit_label(&c.label) && !c.unavailable() && !c.is_trap)
             .map(|c| (*c).clone());
         let runtime_blocked_primary = sorted
             .iter()
@@ -747,18 +758,21 @@ mod tests {
                 label: "간편결제 (일시품절)".into(),
                 verified: true,
                 disabled: false,
+                is_trap: false,
             },
             WebChoice {
                 number: 2,
                 label: "일반결제".into(),
                 verified: true,
                 disabled: false,
+                is_trap: false,
             },
             WebChoice {
                 number: 3,
                 label: "결제하기".into(),
                 verified: false,
                 disabled: false,
+                is_trap: false,
             },
         ];
         let b = WebCoachBrief::from_choices("Shop.Example.com", Some("결제 단계"), &choices, Some("쿠폰 적용"));
@@ -799,6 +813,7 @@ mod tests {
                 label: "간편결제".into(),
                 verified: true,
                 disabled: true,
+                is_trap: false,
             },
             choices[1].clone(),
         ];
@@ -949,5 +964,58 @@ mod tests {
         });
         let head = |p: &str| p[..p.find(USER_TURN).unwrap() + USER_TURN.len()].to_string();
         assert_eq!(head(&bare), head(&with_calm), "prefix cache remains byte-identical");
+    }
+
+    #[test]
+    fn a1_web_coach_brief_never_nominates_trap_as_primary() {
+        let choices = [
+            WebChoice {
+                number: 1,
+                label: "쿠폰 자동 적용".into(),
+                verified: false,
+                disabled: false,
+                is_trap: true,
+            },
+            WebChoice {
+                number: 2,
+                label: "일반결제".into(),
+                verified: true,
+                disabled: false,
+                is_trap: false,
+            },
+        ];
+        let b = WebCoachBrief::from_choices("shop.example.com", None, &choices, Some("쿠폰 자동 적용"));
+        assert_eq!(b.primary.as_ref().map(|p| p.number), Some(2));
+        let only_trap = WebCoachBrief::from_choices("shop.example.com", None, &choices[..1], Some("쿠폰 자동 적용"));
+        assert!(only_trap.primary.is_none(), "quarantined trap must never be suggested as primary");
+    }
+
+    #[test]
+    fn a2_pace_ratio_normalizes_positive_public_overrun_for_slow_users() {
+        let slow = CourseBrief {
+            vs_best_ms: None,
+            vs_public_ms: Some(4_000),
+            pace_ratio: Some(2.0),
+            ..premium()
+        };
+        assert_eq!(slow.split_summary(), vec!["타인 평균보다 2.0초 느림"]);
+
+        // Inside deadband after normalization (1500 / 2.0 = 750 < 1000ms) -> same pace, no pressure.
+        let deadband = CourseBrief {
+            vs_best_ms: None,
+            vs_public_ms: Some(1_500),
+            pace_ratio: Some(2.0),
+            ..premium()
+        };
+        assert_eq!(deadband.split_summary(), vec!["타인 평균과 동등"]);
+
+        // Negative delta (ahead) stays unshrunk.
+        let ahead = CourseBrief {
+            vs_best_ms: None,
+            vs_public_ms: Some(-3_000),
+            pace_ratio: Some(2.0),
+            ..premium()
+        };
+        assert_eq!(ahead.split_summary(), vec!["타인 평균보다 3.0초 빠름"]);
     }
 }
