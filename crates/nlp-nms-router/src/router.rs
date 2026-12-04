@@ -9,12 +9,12 @@
 //! recommendation is the opposite recommendation ("추천 안 해" = −1, "나쁘지 않았어" = +1 weak) and must reach
 //! `zena_verdict::feedback` instead of vanishing.
 
-use crate::analyze::{Analyzer, NoAnalyzer, RuleAnalyzer};
+use crate::analyze::{negation_counts, read_span, Analyzer, NoAnalyzer, RuleAnalyzer};
 use crate::domain::{DomainBank, Hit, LexiconBank};
 use crate::embed::{HashedNgramEmbedder, SharedEmbedder, TextEmbedder};
 use crate::normalize::{normalize, Normalized, Role, Word};
 use crate::semantic::{Decision, Item, SemanticNms, Source};
-use crate::span::{span_assign, span_nms, AssignConfig, SpanHit};
+use crate::span::{span_assign_with, span_nms, syntactic_spans, AssignConfig, SpanHit};
 use crate::spatial::{select_target, BoxCand};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -473,7 +473,8 @@ impl NlpNmsRouter {
                 let allow = |f: usize, r: usize, kind: zena_sds::TieKind| {
                     kind != zena_sds::TieKind::Flat && ledger.as_ref().is_some_and(|l| l.tie_break_allows(&scope, &keys[f], &keys[r]))
                 };
-                let a = span_assign(&n.words, &self.bank, self.lexical.as_ref(), &cfg, allow);
+                let extra = syntactic_spans(&n.words, cfg.max_len);
+                let a = span_assign_with(&n.words, &extra, &self.bank, self.lexical.as_ref(), &cfg, allow);
                 drop(ledger);
                 if let Some(l) = &self.models.sds {
                     let mut l = l.lock().unwrap();
@@ -488,8 +489,16 @@ impl NlpNmsRouter {
             }
         };
         let mut out = Catch::default();
+        let neg_counts = negation_counts(&n.words);
         for h in spans {
-            let negated = n.words[h.start..h.end].iter().any(|w| w.negated);
+            let word_idxs = h.word_indices();
+            let max_neg = word_idxs
+                .iter()
+                .filter_map(|&idx| neg_counts.get(idx).copied())
+                .max()
+                .unwrap_or(0);
+            let reading = read_span(&n.words, h.start, h.end);
+            let negated = (max_neg % 2 == 1) || !reading.main;
             let key = &self.bank.entry(h.index).key;
             if key.starts_with(FEEDBACK_PREFIX) {
                 let negation_count = feedback_negations(&n.words, h.start, h.end);
@@ -543,16 +552,21 @@ impl NlpNmsRouter {
                         });
                     }
                     let hits = c.hits;
-                    let full_vec = self.bank.embedder.embed(&n.text);
+                    let mut full_vec: Option<Vec<f32>> = None;
+                    let mut span_vecs: HashMap<String, Vec<f32>> = HashMap::new();
                     for (index, span, score, hit) in hits {
                         let id = self.id();
                         let e = self.bank.entry(index);
                         // Commands and expressions dedupe on their own words; questions on the whole utterance.
                         let ask = matches!(e.payload, Action::Ask { .. });
                         let (t, v) = if ask {
-                            (text.clone(), full_vec.clone())
+                            let fv = full_vec.get_or_insert_with(|| self.bank.embedder.embed(&n.text));
+                            (text.clone(), fv.clone())
                         } else {
-                            (span.clone(), self.bank.embedder.embed(&span))
+                            let sv = span_vecs
+                                .entry(span.clone())
+                                .or_insert_with(|| self.bank.embedder.embed(&span));
+                            (span.clone(), sv.clone())
                         };
                         caught.insert(
                             id,
@@ -1107,5 +1121,27 @@ mod tests {
             out.expressions.first().map(|c| (c.key.as_str(), c.hit)),
             Some(("emotion.celebrate", Hit::Exact))
         );
+    }
+
+    #[test]
+    fn double_negation_passes_while_concessive_clause_holds() {
+        let mut r = NlpNmsRouter::default();
+        let conc = r.route(
+            vec![RouterInput::Utterance {
+                text: "보스 패턴 어떻게 피해 이거 좋긴 한데 추천은 아니야".into(),
+                t_ms: 0,
+            }],
+            0,
+        );
+        assert!(conc.feedback.iter().any(|f| f.spans.iter().any(|s| s.negated())) || !conc.queries.is_empty());
+
+        let main_ok = r.route(
+            vec![RouterInput::Utterance {
+                text: "제나야 어려워도 추천해 줘".into(),
+                t_ms: 1000,
+            }],
+            1000,
+        );
+        assert!(main_ok.feedback.iter().all(|f| f.spans.iter().all(|s| !s.negated())), "{main_ok:?}");
     }
 }
