@@ -24,20 +24,12 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use zena_core::tools::{AvatarPart, CharacterEmote};
 
-use crate::protocol::{result_json, McpClient};
+pub use lv_avatar::solidcraft_spec::{
+    candidate_binary_paths, list_commands_compact_params, mcp_cli_args, part_script, prop_script,
+    robot_articulated_script, robot_script, NEEDED_COMMANDS,
+};
 
-/// Batch commands the built-in scripts use (all documented in SolidCraft's `docs/mcp.md`).
-pub const NEEDED_COMMANDS: [&str; 9] = [
-    "sketch.create",
-    "sketch.rectangle.two_point",
-    "sketch.circle.center",
-    "sketch.finish",
-    "solid.box",
-    "solid.extrude",
-    "solid.fillet",
-    "solid.move",
-    "appearance.assign",
-];
+use crate::protocol::{result_json, McpClient};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -81,11 +73,11 @@ fn display_path(p: &Path) -> String {
 }
 
 impl SolidCraftBridge {
-    /// Spawns `exe mcp --allow-path allow_dir`, checks the session tools and logs missing batch commands.
+    /// Spawns `exe mcp --headless --structured --allow-path allow_dir`, checks the session tools and logs missing batch commands.
     pub fn connect(exe: &Path, allow_dir: &Path, template_dir: Option<&Path>) -> Result<Self> {
         std::fs::create_dir_all(allow_dir).with_context(|| format!("creating {}", allow_dir.display()))?;
         let allow_dir = allow_dir.canonicalize()?;
-        let args = vec!["mcp".to_string(), "--allow-path".to_string(), display_path(&allow_dir)];
+        let args = mcp_cli_args(&display_path(&allow_dir));
         let mut client = McpClient::spawn(exe, &args)?;
         let tools = client.list_tools()?;
         for t in ["new_design", "batch", "export"] {
@@ -95,7 +87,7 @@ impl SolidCraftBridge {
         }
         let mut missing = Vec::new();
         if tools.iter().any(|x| x == "list_commands") {
-            match client.call_tool("list_commands", json!({}), Duration::from_secs(30)) {
+            match client.call_tool("list_commands", list_commands_compact_params(), Duration::from_secs(30)) {
                 Ok(r) => {
                     let mut ids = HashSet::new();
                     command_ids(&result_json(&r), &mut ids);
@@ -196,12 +188,17 @@ impl SolidCraftBridge {
         self.run(&name, s, out)
     }
 
-    /// The Track A robot body, with the forge face (and its VRM-named morph targets) grafted on.
+    /// The Track A robot body, with the forge face (and its VRM-named morph targets) grafted on
+    /// node-locally (`head`) and grounded at `Y = 0.0`.
     pub fn forge_robot(&mut self, out: &Path) -> Result<PathBuf> {
         let s = self.script("robot", &[], || Some(robot_script()))?;
         let path = self.run("robot", s, out)?;
         let mut body = crate::mesh::load_glb(&std::fs::read(&path)?)?;
-        body.append(&crate::forge::robot_face(), crate::mesh::IDENTITY);
+        let face = crate::forge::robot_face();
+        if crate::mesh::graft_to_node(&mut body, &face, "head").is_err() {
+            body.append(&face, crate::mesh::IDENTITY);
+        }
+        crate::mesh::ground_to_y_zero(&mut body);
         std::fs::write(&path, crate::mesh::write_glb(&body))?;
         Ok(path)
     }
@@ -246,287 +243,33 @@ pub fn load_template(dir: &Path, name: &str, vars: &[(&str, f64)]) -> Option<Vec
     Some(out)
 }
 
-/// `SOLIDCRAFT_CLI`, then `solidcraft-cli(.exe)` on `PATH`, then `C:\Program Files\SolidCraft\solidcraft-cli.exe`.
+/// `SOLIDCRAFT_CLI`, then candidates on `PATH`, then official Windows MSI install paths.
 pub fn find_solidcraft() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SOLIDCRAFT_CLI").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["solidcraft-cli.exe", "solidcraft-cli"]
-    } else {
-        &["solidcraft-cli"]
-    };
+    let candidates = candidate_binary_paths();
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            for n in names {
-                let p = dir.join(n);
+            for c in &candidates {
+                let p_cand = Path::new(c);
+                if p_cand.is_absolute() {
+                    continue;
+                }
+                let p = dir.join(p_cand);
                 if p.is_file() {
                     return Some(p);
                 }
             }
         }
     }
-    let pf = Path::new(r"C:\Program Files\SolidCraft\solidcraft-cli.exe");
-    pf.is_file().then(|| pf.to_path_buf())
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Script builders (forge coordinates in metres, converted to Z-up millimetres)
-// ---------------------------------------------------------------------------------------------------------
-
-#[derive(Default)]
-struct Script {
-    cmds: Vec<Value>,
-    bodies: usize,
-}
-
-fn mm(v: f32) -> f64 {
-    ((v as f64) * 1000.0 * 100.0).round() / 100.0
-}
-
-/// glTF (Y up, +Z front, metres) → CAD (Z up, −Y front, millimetres).
-fn cad(p: [f32; 3]) -> [f64; 3] {
-    [mm(p[0]), mm(-p[2]), mm(p[1])]
-}
-
-impl Script {
-    fn cmd(&mut self, command: &str, params: Value) {
-        self.cmds.push(json!({"command": command, "params": params}));
-    }
-
-    fn new_body(&mut self, color: &str) -> String {
-        self.bodies += 1;
-        let b = format!("Body{}", self.bodies);
-        self.cmd("appearance.assign", json!({"bodies": [b], "color": color}));
-        b
-    }
-
-    fn fillet(&mut self, body: &str, radius: f32) {
-        if radius > 0.0 {
-            self.cmd("solid.fillet", json!({"edges": [format!("{body}/edges")], "radius": mm(radius)}));
+    for c in candidates {
+        let p = Path::new(c);
+        if p.is_absolute() && p.is_file() {
+            return Some(p.to_path_buf());
         }
     }
-
-    /// Axis-aligned box at a forge-space centre / size.
-    fn block(&mut self, centre: [f32; 3], size: [f32; 3], color: &str, fillet: f32) -> String {
-        let c = cad(centre);
-        let s = [mm(size[0]), mm(size[2]), mm(size[1])];
-        let corner = [c[0] - s[0] / 2.0, c[1] - s[1] / 2.0, c[2] - s[2] / 2.0];
-        self.cmd(
-            "solid.box",
-            json!({"corner": corner, "length": s[0], "width": s[1], "height": s[2], "operation": "new_body", "targets": []}),
-        );
-        let b = self.new_body(color);
-        self.fillet(&b, fillet);
-        b
-    }
-
-    /// A disc facing the viewer: a circle on the front (XZ) plane extruded `depth`.
-    fn disc(&mut self, centre: [f32; 2], radius: f32, depth: f32, color: &str) -> String {
-        self.cmd("sketch.create", json!({"plane": "XZ"}));
-        self.cmd(
-            "sketch.circle.center",
-            json!({"center": [mm(centre[0]), mm(centre[1])], "radius": mm(radius)}),
-        );
-        self.cmd("sketch.finish", json!({}));
-        self.cmd("solid.extrude", json!({"distance": mm(depth), "operation": "new_body"}));
-        let b = self.new_body(color);
-        self.fillet(&b, depth * 0.3);
-        b
-    }
-
-    /// A flat plate facing the viewer: a rectangle on the front plane extruded `depth`.
-    fn plate(&mut self, p0: [f32; 2], p1: [f32; 2], depth: f32, color: &str) -> String {
-        self.cmd("sketch.create", json!({"plane": "XZ"}));
-        self.cmd(
-            "sketch.rectangle.two_point",
-            json!({"p0": [mm(p0[0]), mm(p0[1])], "p1": [mm(p1[0]), mm(p1[1])]}),
-        );
-        self.cmd("sketch.finish", json!({}));
-        self.cmd("solid.extrude", json!({"distance": mm(depth), "operation": "new_body"}));
-        self.new_body(color)
-    }
-
-    /// Rotates bodies about the CAD axis through the origin; `view_deg` is counter-clockwise as seen by the viewer
-    /// (about the −Y view axis, i.e. `angle = −view_deg` about +Y).
-    fn spin(&mut self, bodies: &[String], view_deg: f32) {
-        if !bodies.is_empty() && view_deg.abs() > 1e-3 {
-            self.cmd("solid.move", json!({"bodies": bodies, "axis": "Y", "angle": -(view_deg as f64)}));
-        }
-    }
-
-    fn heart(&mut self, centre: [f32; 2], scale: f32, color: &str) -> Vec<String> {
-        let [cx, cy] = centre;
-        let mut b = vec![
-            self.disc([cx - 0.045 * scale, cy + 0.025 * scale], 0.05 * scale, 0.05 * scale, color),
-            self.disc([cx + 0.045 * scale, cy + 0.025 * scale], 0.05 * scale, 0.05 * scale, color),
-        ];
-        for (i, w) in [0.19f32, 0.15, 0.11, 0.07, 0.03].iter().enumerate() {
-            let y = cy + (0.01 - 0.019 * i as f32) * scale;
-            b.push(self.block([cx, y, 0.0], [w * scale, 0.02 * scale, 0.05 * scale], color, 0.004 * scale));
-        }
-        b
-    }
-}
-
-/// Batch commands for an emote prop (`None` for emotes without a prop form, as in [`crate::forge::emote_prop`]).
-pub fn prop_script(emote: CharacterEmote, angle_deg: f32) -> Option<Vec<Value>> {
-    use CharacterEmote as E;
-    let mut s = Script::default();
-    match emote {
-        E::ComicAnger3d => {
-            for (sx, sy) in [(1.0f32, 1.0f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
-                s.block([sx * 0.045, sy * 0.08, 0.0], [0.024, 0.07, 0.03], "#EB141F", 0.006);
-                s.block([sx * 0.08, sy * 0.045, 0.0], [0.07, 0.024, 0.03], "#EB141F", 0.006);
-            }
-        }
-        E::SparkleIdea => {
-            s.disc([0.0, 0.03], 0.062, 0.05, "#FFDB40");
-            s.block([0.0, -0.035, 0.0], [0.07, 0.04, 0.05], "#FFDB40", 0.008);
-            for k in 0..4 {
-                let w = if k % 2 == 0 { 0.062 } else { 0.054 };
-                s.block([0.0, -0.06 - 0.012 * k as f32, 0.0], [w, 0.01, w], "#9E9EAD", 0.002);
-            }
-            for (c, r) in [([-0.088f32, 0.082f32], 0.03f32), ([0.09, 0.078], 0.022), ([0.095, -0.02], 0.016)] {
-                s.block([c[0], c[1], 0.0], [2.0 * r, 0.3 * r, 0.3 * r], "#FFF28C", 0.0);
-                s.block([c[0], c[1], 0.0], [0.3 * r, 2.0 * r, 0.3 * r], "#FFF28C", 0.0);
-            }
-        }
-        E::Exclaim3d => {
-            let bar = s.plate([-0.025, -0.035], [0.025, 0.095], 0.05, "#F22E1A");
-            s.fillet(&bar, 0.012);
-            s.disc([0.0, -0.085], 0.026, 0.05, "#FF8C1A");
-        }
-        E::ThreatArrow3d => {
-            let mut bodies = Vec::new();
-            let mut part = |s: &mut Script, c: [f32; 2], size: [f32; 2]| {
-                bodies.push(s.block([c[0], c[1], 0.0], [size[0], size[1], 0.04], "#FF5214", 0.004));
-                bodies.push(s.block([c[0], c[1], -0.016], [size[0] + 0.016, size[1] + 0.016, 0.02], "#FFFFFF", 0.0));
-            };
-            part(&mut s, [-0.0425, 0.0], [0.125, 0.044]);
-            for (k, h) in [0.055f32, 0.041, 0.027, 0.013].iter().enumerate() {
-                part(&mut s, [0.0306 + 0.0212 * k as f32, 0.0], [0.0212, 2.0 * h]);
-            }
-            s.spin(&bodies, angle_deg);
-        }
-        E::SweatPanic => {
-            for (c, k) in [([0.03f32, -0.03f32], 1.0f32), ([-0.065, 0.045], 0.6), ([0.088, 0.075], 0.4)] {
-                s.disc(c, 0.035 * k, 0.04 * k, "#8CD1FF");
-                s.block([c[0], c[1] + 0.035 * k, 0.0], [0.03 * k, 0.05 * k, 0.03 * k], "#8CD1FF", 0.012 * k);
-            }
-        }
-        E::ChibiHeart => {
-            s.heart([0.0, 0.0], 1.0, "#FF6199");
-        }
-        E::HeartEyes => {
-            s.heart([-0.062, 0.0], 0.5, "#FF6199");
-            s.heart([0.062, 0.0], 0.5, "#FF6199");
-        }
-        E::Question => {
-            for (c, size) in [
-                ([0.0f32, 0.085f32], [0.07f32, 0.022f32]),
-                ([-0.035, 0.06], [0.022, 0.03]),
-                ([0.035, 0.055], [0.022, 0.06]),
-                ([0.015, 0.025], [0.05, 0.022]),
-                ([0.0, -0.005], [0.022, 0.04]),
-            ] {
-                s.block([c[0], c[1], 0.0], [size[0], size[1], 0.035], "#7361F2", 0.006);
-            }
-            s.disc([0.0, -0.075], 0.02, 0.035, "#7361F2");
-        }
-        E::MusicNote => {
-            s.disc([-0.03, -0.07], 0.032, 0.03, "#4D40BF");
-            s.block([0.0, 0.0, 0.0], [0.016, 0.16, 0.02], "#4D40BF", 0.0);
-            s.block([0.025, 0.07, 0.0], [0.05, 0.016, 0.02], "#4D40BF", 0.0);
-            s.block([0.045, 0.045, 0.0], [0.016, 0.04, 0.02], "#4D40BF", 0.0);
-        }
-        E::ReliefSigh => {
-            for (c, r) in [
-                ([-0.06f32, 0.0f32], 0.04f32),
-                ([-0.015, 0.02], 0.05),
-                ([0.04, 0.005], 0.043),
-                ([0.09, 0.03], 0.022),
-            ] {
-                s.disc(c, r, 0.06, "#F2F7FF");
-            }
-        }
-        E::ChibiCheer | E::Tears | E::StarEyes | E::DizzySpiral => return None,
-    }
-    Some(s.cmds)
-}
-
-/// Batch commands for an accessory around a head of radius ~0.5 at the origin.
-pub fn part_script(part: AvatarPart) -> Vec<Value> {
-    let mut s = Script::default();
-    match part {
-        AvatarPart::Headset => {
-            s.block([0.0, 0.545, 0.0], [0.62, 0.05, 0.06], "#26262E", 0.02);
-            for x in [-1.0f32, 1.0] {
-                s.block([x * 0.545, 0.3, 0.0], [0.05, 0.5, 0.06], "#26262E", 0.02);
-                s.block([x * 0.565, 0.0, 0.0], [0.09, 0.26, 0.26], "#4D3873", 0.04);
-                s.block([x * 0.62, 0.0, 0.0], [0.02, 0.17, 0.17], "#6B40B3", 0.008);
-            }
-            s.block([-0.56, -0.2, 0.2], [0.02, 0.02, 0.36], "#26262E", 0.0);
-            s.block([-0.38, -0.29, 0.44], [0.36, 0.02, 0.02], "#26262E", 0.0);
-            s.block([-0.18, -0.29, 0.46], [0.06, 0.06, 0.06], "#141419", 0.025);
-        }
-        AvatarPart::Glasses => {
-            for x in [-1.0f32, 1.0] {
-                let c = [x * 0.18, 0.04];
-                s.block([c[0], c[1] + 0.085, 0.5], [0.24, 0.022, 0.022], "#291F38", 0.006);
-                s.block([c[0], c[1] - 0.085, 0.5], [0.24, 0.022, 0.022], "#291F38", 0.006);
-                s.block([c[0] - 0.12, c[1], 0.5], [0.022, 0.19, 0.022], "#291F38", 0.006);
-                s.block([c[0] + 0.12, c[1], 0.5], [0.022, 0.19, 0.022], "#291F38", 0.006);
-                s.block([c[0], c[1], 0.5], [0.22, 0.15, 0.004], "#B3D9FF", 0.0);
-                s.block([x * 0.31, 0.06, 0.25], [0.02, 0.02, 0.5], "#291F38", 0.0);
-            }
-            s.block([0.0, 0.07, 0.5], [0.12, 0.02, 0.02], "#291F38", 0.006);
-        }
-        AvatarPart::CatEars => {
-            for view_deg in [35.0f32, -35.0] {
-                let mut b = Vec::new();
-                for (k, w) in [0.24f32, 0.16, 0.08].iter().enumerate() {
-                    b.push(s.block([0.0, 0.43 + 0.07 * k as f32, 0.0], [*w, 0.07, 0.07], "#4D3873", 0.01));
-                }
-                b.push(s.block([0.0, 0.46, 0.04], [0.12, 0.06, 0.02], "#FFADC7", 0.005));
-                s.spin(&b, view_deg);
-            }
-        }
-        AvatarPart::Ribbon => {
-            let b = vec![
-                s.block([0.0, 0.53, 0.12], [0.07, 0.07, 0.06], "#C7366B", 0.02),
-                s.block([-0.1, 0.53, 0.12], [0.14, 0.12, 0.045], "#EB4D85", 0.025),
-                s.block([0.1, 0.53, 0.12], [0.14, 0.12, 0.045], "#EB4D85", 0.025),
-            ];
-            s.spin(&b, -30.0);
-        }
-    }
-    s.cmds
-}
-
-/// Batch commands for the Track A robot body (head ~1 m wide at the origin). The eyes and mouth are not
-/// modelled here — [`SolidCraftBridge::forge_robot`] grafts on the forge face with its morph targets.
-pub fn robot_script() -> Vec<Value> {
-    let mut s = Script::default();
-    let (white, purple, violet, dark, grey) = ("#EDEDF5", "#4D3873", "#6B40B3", "#0D0A17", "#8C8C9E");
-    s.block([0.0, 0.0, 0.0], [1.0, 0.82, 0.86], white, 0.2);
-    for x in [-1.0f32, 1.0] {
-        s.block([x * 0.53, -0.02, 0.0], [0.1, 0.3, 0.3], purple, 0.045);
-    }
-    s.block([0.0, 0.425, 0.0], [0.11, 0.05, 0.11], grey, 0.01);
-    s.block([0.0, 0.53, 0.0], [0.036, 0.2, 0.036], grey, 0.0);
-    s.block([0.0, 0.64, 0.0], [0.11, 0.11, 0.11], violet, 0.05);
-    s.block([0.0, -0.03, 0.41], [0.8, 0.52, 0.08], dark, 0.035);
-    s.block([0.0, -0.46, 0.0], [0.18, 0.12, 0.18], grey, 0.0);
-    s.block([0.0, -0.72, 0.0], [0.56, 0.44, 0.42], white, 0.14);
-    s.block([0.0, -0.66, 0.205], [0.26, 0.16, 0.04], purple, 0.015);
-    for x in [-1.0f32, 1.0] {
-        s.block([x * 0.36, -0.72, 0.0], [0.13, 0.32, 0.14], white, 0.05);
-        s.block([x * 0.38, -0.92, 0.0], [0.17, 0.17, 0.17], purple, 0.08);
-        s.block([x * 0.13, -1.0, 0.0], [0.16, 0.18, 0.18], grey, 0.05);
-        s.block([x * 0.14, -1.11, 0.04], [0.22, 0.09, 0.3], purple, 0.04);
-    }
-    s.cmds
+    None
 }
 
 #[cfg(test)]

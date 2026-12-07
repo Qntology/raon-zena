@@ -96,6 +96,9 @@ fn parse_track(s: &str) -> zena_core::tools::AvatarTrack {
     use zena_core::tools::AvatarTrack as T;
     match s.to_ascii_lowercase().replace('_', "-").as_str() {
         "solidcraft" | "robot" | "a" => T::Solidcraft,
+        "articulated-urdf" | "urdf" => T::ArticulatedUrdf,
+        "haring-stage" | "haring" => T::HaringStage,
+        "custom-gen-3d" | "gen3d" => T::CustomGen3d,
         "subculture-2d" | "2d" | "b1" => T::Subculture2d,
         "subculture-3d" | "3d" | "vrm" | "b2" => T::Subculture3d,
         _ => T::Procedural,

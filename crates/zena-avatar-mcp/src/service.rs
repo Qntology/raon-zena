@@ -219,7 +219,17 @@ impl Worker {
             AssetRequest::Body(AvatarTrack::Solidcraft) => {
                 self.mesh_asset("robot_zena.glb", |sc, out| sc.forge_robot(out), crate::forge::robot_zena)
             }
-            AssetRequest::Body(AvatarTrack::Subculture3d) => {
+            AssetRequest::Body(AvatarTrack::ArticulatedUrdf) => self.mesh_asset(
+                "robot_zena_articulated.glb",
+                |sc, out| sc.forge_robot(out),
+                crate::forge::robot_zena_articulated,
+            ),
+            AssetRequest::Body(AvatarTrack::HaringStage) => self.mesh_asset(
+                "haring_stage.glb",
+                |_sc, _out| bail!("HaringStage uses built-in unified procedural forge"),
+                || crate::forge::build_haring_avatar_mesh(&crate::forge::HaringAvatarConfig::default()),
+            ),
+            AssetRequest::Body(AvatarTrack::Subculture3d | AvatarTrack::CustomGen3d) => {
                 let path = match self.cfg.vrm_path.clone() {
                     Some(p) => p,
                     None => self.catalog_vrm()?,
