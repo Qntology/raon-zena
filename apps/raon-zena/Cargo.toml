@@ -15,7 +15,13 @@ premium-discount-nav.workspace = true
 premium-discount-schema.workspace = true
 premium-discount-filter.workspace = true
 premium-discount-relay.workspace = true
+premium-discount-distill.workspace = true
 premium-discount-window = { workspace = true, features = ["win32"] }
+lv-core.workspace = true
+lv-router.workspace = true
+lv-spatial.workspace = true
+lv-planar.workspace = true
+lv-agent.workspace = true
 nlp-nms-router = { path = "../../crates/nlp-nms-router" }
 raon-quant = { path = "../../crates/raon-quant" }
 raon-infer = { path = "../../crates/raon-infer" }

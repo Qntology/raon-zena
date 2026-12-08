@@ -14,6 +14,7 @@ serde.workspace = true
 anyhow = "1"
 # The domain-neutral NLP-NMS core (premium-discount); `neural`: granite embeddings, `stanza`: + Stanza roles.
 premium-discount-nms.workspace = true
+premium-discount-distill.workspace = true
 premium-discount-nlp = { workspace = true, optional = true }
 candle-core = { workspace = true, optional = true }
 

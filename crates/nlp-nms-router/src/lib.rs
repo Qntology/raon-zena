@@ -20,6 +20,44 @@ pub mod router;
 pub use domain::{DomainBank, Hit, LexiconBank};
 pub use router::{Caught, FeedbackCatch, FeedbackSpan, FeedbackWord, NlpNmsRouter, RouterInput, RouterOutput};
 
+/// Unified EmbeddingGemma-2 identifier & full embedding dimension paired with `Mrl256Bank` (Doc 3 Rule 2).
+pub const UNIFIED_EMBED_MODEL_ID: &str = "google/embeddinggemma-2";
+pub const UNIFIED_EMBED_FULL_DIM: usize = premium_discount_distill::mrl::FULL_DIM;
+
+/// Constructs a 2-stage SoA Int8 MRL-256 + 768D exact rerank bank for `google/embeddinggemma-2`.
+pub fn new_gemma2_mrl256_bank() -> anyhow::Result<premium_discount_distill::mrl_bank::Mrl256Bank> {
+    premium_discount_distill::mrl_bank::Mrl256Bank::new(
+        premium_discount_distill::mrl::EmbedModelFamily::MrlNative768,
+        UNIFIED_EMBED_FULL_DIM,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemma2_mrl256_bank_scans_256d_and_ranks_768d_exact_top1() {
+        let mut bank = new_gemma2_mrl256_bank().expect("bank init");
+        assert_eq!(bank.scan_dim, 256);
+        assert_eq!(bank.full_dim, 768);
+
+        let mut d0 = vec![0.0f32; 768];
+        d0[0] = 1.0;
+        let mut d1 = vec![0.0f32; 768];
+        d1[1] = 1.0;
+        bank.push_vector(&d0).unwrap();
+        bank.push_vector(&d1).unwrap();
+
+        let mut q = vec![0.0f32; 768];
+        q[1] = 1.0;
+        let top = bank.search_top_k(&q, 1, 128, false, None).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].0, 1);
+        assert!(top[0].1 > 0.99);
+    }
+}
+
 /// Where the granite model is installed (tests and diagnostics).
 #[cfg(feature = "neural")]
 #[doc(hidden)]

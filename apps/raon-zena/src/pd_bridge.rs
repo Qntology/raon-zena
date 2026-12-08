@@ -23,6 +23,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use lv_agent::factcheck::draft_or_fallback;
+use lv_agent::gates::drop_verdict_words;
 use nlp_nms_router::embed::{HashedNgramEmbedder, SharedEmbedder, TextEmbedder};
 use premium_discount_filter::{LocalFilter, Verdict as FilterVerdict};
 use premium_discount_identity::{hash_id, is_bip39_word, is_valid_phrase};
@@ -34,9 +36,9 @@ use premium_discount_nav::{
     Role as NavRole, Run as NavRun, StepKind, UniversalChoiceBook, UniversalChoiceKind, CROSS_BOUNDARY_BOUNCE_WINDOW_MS,
 };
 use premium_discount_relay::{
-    curate_cross_scope, supersede_sync, Entry as RelayEntry, QuarantineEntry, QuarantineLedger,
-    QuarantineSyncState, Record as RelayRecord, RelayConfig, Sentence as RelaySentence, Standing,
-    SupersedeFacts, Token as RelayToken,
+    curate_cross_scope, select_perforated_paragraphs, supersede_sync, Entry as RelayEntry,
+    PerforatedText, QuarantineEntry, QuarantineLedger, QuarantineSyncState, Record as RelayRecord,
+    RelayConfig, Sentence as RelaySentence, Standing, SupersedeFacts, Token as RelayToken,
 };
 use premium_discount_schema::envelope;
 use premium_discount_window::{sensitive_title, VisibleWindowEntry, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT};
@@ -44,8 +46,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zena_core::brief::{prompt_label, AnalyticBrief};
 use zena_core::claims::{
-    extract_claim_for_query, CandidateKind, Grade, PackedVerdictSlot, RecordStatus,
-    VerdictCandidate, VerdictSlotPacker,
+    extract_claim_for_query, scrub_claim_for_prompt, CandidateKind, Grade, PackedVerdictSlot,
+    RecordStatus, VerdictCandidate, VerdictSlotPacker,
 };
 use zena_core::hydrate::{LabelHydrator, RemoteHit};
 use zena_core::ingress_guard::{IngressPiiScrubber, IngressVerdict};
@@ -765,6 +767,62 @@ impl TrajectoryLedger {
             }
         }
         out
+    }
+
+    pub const PERFORATION_BUDGET: f32 = 0.65;
+
+    /// Doc 3 Rule 4: losslessly compresses multi-app trajectory sections via `select_perforated_paragraphs`
+    /// (`PERFORATION_BUDGET = 0.65`), retaining negation clauses, disjoint conditions, numbers, and technical tokens.
+    #[allow(dead_code)]
+    pub fn build_perforated_cross_app_summary_input(&self, sections: &[String]) -> PerforatedText {
+        let joined = sections.join("\n\n");
+        select_perforated_paragraphs(&joined, Self::PERFORATION_BUDGET)
+    }
+}
+
+/// Local-only post-departure AI course summary stored in a separate sidecar JSON (PD-LC-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct LocalCourseSummaryEntry {
+    pub cc: String,
+    pub course_hash: String,
+    pub step_count: usize,
+    pub hydrated_labels: Vec<String>,
+    pub unresolved_steps: usize,
+    pub summary: String,
+    pub verdict_judged_premium: bool,
+    pub step1_engine: String,
+    pub updated_at_ms: i64,
+}
+
+/// Sidecar store keeping hydrated AI summaries strictly on local disk and out of `ZoneVault` / remote sync.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct LocalCourseSummarySidecar {
+    pub entries: BTreeMap<String, LocalCourseSummaryEntry>,
+}
+
+#[allow(dead_code)]
+pub fn course_summary_sidecar_path(quarantine_path: &Path) -> PathBuf {
+    quarantine_path.with_extension("course_summaries_v1.json")
+}
+
+#[allow(dead_code)]
+impl LocalCourseSummarySidecar {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        raon_infer::device::write_file_atomic(path, &bytes)?;
+        Ok(())
     }
 }
 
@@ -2029,6 +2087,148 @@ impl PdBridge {
         Some(run)
     }
 
+    /// PD-LC-01: Hydrates labels from in-memory `LocalMirrorIndex` (zero raw `0x...` hashes), scrubs PII/seeds,
+    /// injects prompt after `<|im_start|>user\n` with `FORBIDDEN VALUES` + Step 1 script routing, enforces
+    /// `privacy_epoch` cancellation, runs `draft_or_fallback` + `drop_verdict_words`, and writes ONLY to the
+    /// local `LocalCourseSummarySidecar` JSON (never `ZoneVault` or remote sync).
+    #[allow(dead_code)]
+    pub fn summarize_closed_run_local_sidecar(
+        &self,
+        cc: &str,
+        run: &NavRun,
+        verdict_judged_premium: bool,
+        captured_privacy_epoch: u64,
+        now_ms: i64,
+        llm_reduce: &mut dyn FnMut(&str) -> String,
+    ) -> Option<LocalCourseSummaryEntry> {
+        if captured_privacy_epoch != self.rag.privacy_epoch.load(Ordering::Acquire) {
+            return None;
+        }
+        let scrubber = IngressPiiScrubber::with_seed_detector(&detect_seed_phrase_checked);
+        let mut hydrated_labels = Vec::new();
+        let mut unresolved_steps = 0usize;
+        {
+            let mirror = self.rag.mirror.lock().ok()?;
+            for step in &run.steps {
+                if let Some(raw) = mirror.label_for_to(&step.hash) {
+                    let mut buf = raw;
+                    let clean_opt = match scrubber.inspect_and_scrub(&mut buf) {
+                        IngressVerdict::HardBlocked { .. } => None,
+                        IngressVerdict::Scrubbed { sanitized_text, .. } => Some(sanitized_text),
+                        IngressVerdict::Clean(clean) => Some(clean),
+                    };
+                    if let Some(clean_raw) = clean_opt {
+                        let claimed = scrub_claim_for_prompt(&clean_raw);
+                        let lbl = prompt_label(&claimed);
+                        if !lbl.is_empty() && !lbl.contains("0x") {
+                            hydrated_labels.push(lbl);
+                            continue;
+                        }
+                    }
+                }
+                unresolved_steps += 1;
+            }
+        }
+
+        let script_sample = if hydrated_labels.is_empty() {
+            "단계 요약".to_string()
+        } else {
+            hydrated_labels.join(" ")
+        };
+        let step1_engine = crate::llm::select_step1_summary_engine(&script_sample);
+        let barometer_note = if unresolved_steps > 0 {
+            format!("미복원 스텝 {unresolved_steps}건")
+        } else {
+            "전부 복원".to_string()
+        };
+        let framing = if verdict_judged_premium {
+            "[판정완료-프리미엄]"
+        } else {
+            "[사실기록-판정전]"
+        };
+        let clean_cc = prompt_label(&normalize_cc(cc));
+        let fact_source = format!(
+            "단계 {}건, 소요 {}ms, 복원 라벨=[{}], {barometer_note}",
+            run.steps.len(),
+            run.total_ms,
+            hydrated_labels.join(", "),
+        );
+        let deterministic_fallback = format!(
+            "{framing} 단계 {}건, 소요 {}ms, {}",
+            run.steps.len(),
+            run.total_ms,
+            if hydrated_labels.is_empty() {
+                barometer_note.clone()
+            } else {
+                format!("경로=[{}]", hydrated_labels.join(" -> "))
+            }
+        );
+        let prompt = format!(
+            "<|im_start|>system\nCourse summarizer\n<|im_end|>\n<|im_start|>user\n\
+             {framing} 앱={clean_cc}; 단계={}건; 소요={}ms; 경로=[{}]; {barometer_note}\n\
+             FORBIDDEN VALUES: 추천, 최적, 프리미엄, recommended, optimal, best choice\n\
+             <|im_end|>\n<|im_start|>assistant\n",
+            run.steps.len(),
+            run.total_ms,
+            hydrated_labels.join(" -> "),
+        );
+
+        let raw_draft = llm_reduce(&prompt);
+        if captured_privacy_epoch != self.rag.privacy_epoch.load(Ordering::Acquire) {
+            return None;
+        }
+        let (checked, _ok, _bad) =
+            draft_or_fallback(&raw_draft, &fact_source, &deterministic_fallback);
+        let summary = drop_verdict_words(&checked, verdict_judged_premium);
+
+        let entry = LocalCourseSummaryEntry {
+            cc: normalize_cc(cc),
+            course_hash: run.course.clone(),
+            step_count: run.steps.len(),
+            hydrated_labels,
+            unresolved_steps,
+            summary,
+            verdict_judged_premium,
+            step1_engine: step1_engine.as_str().to_string(),
+            updated_at_ms: now_ms,
+        };
+        let path = course_summary_sidecar_path(&self.quarantine_path);
+        let mut sidecar = LocalCourseSummarySidecar::load(&path);
+        sidecar
+            .entries
+            .insert(format!("{}|{}", entry.cc, entry.course_hash), entry.clone());
+        if let Err(e) = sidecar.save(&path) {
+            eprintln!("[pd] course summary sidecar not saved: {e:#}");
+        }
+        Some(entry)
+    }
+
+    /// Closes the current run into hash-only `ZoneVault`, then asynchronously/post-departure generates the
+    /// local hydrated course summary sidecar entry.
+    #[allow(dead_code)]
+    pub fn on_app_left_with_local_summary(
+        &mut self,
+        frozen_spans: &[(i64, i64)],
+        verdict_judged_premium: bool,
+        now_ms: i64,
+        llm_reduce: &mut dyn FnMut(&str) -> String,
+    ) -> (Option<NavRun>, Option<LocalCourseSummaryEntry>) {
+        let cc = self.live_run.cc.clone();
+        let captured_privacy_epoch = self.rag.privacy_epoch.load(Ordering::Acquire);
+        let Some(run) = self.on_app_left(frozen_spans) else {
+            return (None, None);
+        };
+        let entry = self.summarize_closed_run_local_sidecar(
+            &cc,
+            &run,
+            verdict_judged_premium,
+            captured_privacy_epoch,
+            now_ms,
+            llm_reduce,
+        );
+        (Some(run), entry)
+    }
+
     /// 선택 장부의 판정을 보이는 라벨에 대해 웹 행으로 (아직 표본이 모자란 라벨은 빼고, 함정은 `is_friction_trap`)
     pub fn choice_rows_for(&self, cc: &str, labels: &[&str]) -> Vec<WebAnalyticTierRow> {
         labels
@@ -2179,7 +2379,7 @@ impl PdBridge {
                 record: r,
             })
             .collect();
-        let report = curate_cross_scope(&entries, &embedder, &RelayConfig::default());
+        let report = curate_cross_scope(&entries, &embedder, &RelayConfig::for_embedding_gemma2());
         let mut added = 0usize;
         if let Ok(mut q) = self.rag.quarantine.lock() {
             for s in &report.supersessions {
@@ -3173,5 +3373,104 @@ mod tests {
         privacy_epoch.fetch_add(1, Ordering::AcqRel);
         std::thread::sleep(Duration::from_millis(260));
         assert!(worker.try_recv().is_none(), "stale pre-lock RAG outcome must be dropped");
+    }
+
+    #[test]
+    fn trajectory_ledger_perforation_preserves_negation_conditions_and_budget() {
+        let mut traj = TrajectoryLedger::default();
+        traj.record_edge("wiki.local", "game.exe", vec!["0xkey-1".into()], 1_000);
+        let filler = "이 문단은 단순한 배경 묘사로 구성된 일반적인 안내 문장입니다.";
+        let sections = vec![
+            "# 절차 개요\n머리말 요약".to_string(),
+            filler.to_string(),
+            filler.to_string(),
+            filler.to_string(),
+            "단, 하드 모드에서는 물약 사용 금지. 회복 효과는 적용되지 않는다.".to_string(),
+            filler.to_string(),
+            filler.to_string(),
+            "옵션 --release 및 Ctrl+Shift+B 단축키와 2500 데미지 상한 확인.".to_string(),
+        ];
+        let perf = traj.build_perforated_cross_app_summary_input(&sections);
+        assert_eq!(perf.paragraphs, sections.len());
+        assert!(perf.text.contains("적용되지 않는다"));
+        assert!(perf.text.contains("Ctrl+Shift+B"));
+        assert!(perf.text.contains("2500"));
+        assert!(perf.fallback_full || perf.perforated());
+    }
+
+    #[test]
+    fn on_app_left_local_summary_hydrates_guards_facts_privacy_and_isolates_sidecar() {
+        let tmp = std::env::temp_dir().join(format!("zena_course_summary_test_{}.json", std::process::id()));
+        let sidecar_path = course_summary_sidecar_path(&tmp);
+        let vault_path = zone_vault_path(&tmp);
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(&vault_path);
+
+        let privacy_epoch = Arc::new(AtomicU64::new(0));
+        let mut bridge = PdBridge::new(
+            None,
+            SharedEmbedder(Arc::new(HashedNgramEmbedder::default())),
+            Arc::new(AtomicU64::new(0)),
+            privacy_epoch.clone(),
+            false,
+            tmp.clone(),
+        );
+        let (cc, s0, s1) = (
+            "game.example",
+            "0x1111111111111111111111111111111111111111",
+            "0x2222222222222222222222222222222222222222",
+        );
+        let h0 = element_hash(s0, "btn.gate").unwrap();
+        let h1 = element_hash(s1, "btn.secret").unwrap();
+        let (h0_copy, h1_copy) = (h0.clone(), h1.clone());
+        {
+            let mut m = bridge.rag.mirror.lock().unwrap();
+            m.register_label(&h0, "우측 성문 열기");
+            // h1 deliberately omitted to verify unresolved steps remain count-only
+        }
+        bridge.push_checkpoint(cc, Checkpoint::new(1_000, StepKind::Element, h0, None));
+        bridge.push_checkpoint(cc, Checkpoint::new(5_500, StepKind::Element, h1, None));
+
+        // 1) Fact-check mismatch triggers deterministic fallback + verdict word stripping
+        let mut seen_user_boundary = false;
+        let (run_opt, entry_opt) = bridge.on_app_left_with_local_summary(&[], false, 6_000, &mut |prompt| {
+            seen_user_boundary = prompt.contains("<|im_start|>user\n")
+                && prompt.contains("FORBIDDEN VALUES")
+                && !prompt.contains(&h0_copy)
+                && !prompt.contains(&h1_copy);
+            assert!(seen_user_boundary, "prompt leaked raw hash or lacked boundary: {prompt}");
+            "우측 성문 열기 단계 2건 소요 99999ms 추천 경로".to_string()
+        });
+        assert!(seen_user_boundary);
+        let run = run_opt.expect("closed run");
+        let entry = entry_opt.expect("summary entry");
+        assert_eq!(entry.unresolved_steps, 1);
+        assert_eq!(entry.step1_engine, "raon-1-nano");
+        assert!(!entry.summary.contains("99999"));
+        assert!(!entry.summary.contains("추천"));
+        assert!(!entry.summary.contains("0x"));
+        assert!(sidecar_path.exists());
+
+        // ZoneVault remains strictly hash-only (zero hydrated labels inside ZoneVault JSON)
+        let vault_json = std::fs::read_to_string(&vault_path).expect("vault saved");
+        assert!(!vault_json.contains("우측 성문 열기"), "ZoneVault must stay label-free");
+
+        // 2) Privacy epoch bump mid-summary cancels output and drops entry
+        let dropped = bridge.summarize_closed_run_local_sidecar(
+            cc,
+            &run,
+            true,
+            0,
+            7_000,
+            &mut |_prompt| {
+                privacy_epoch.fetch_add(1, Ordering::AcqRel);
+                "단계 2건 소요 4500ms".to_string()
+            },
+        );
+        assert!(dropped.is_none());
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&sidecar_path);
+        let _ = std::fs::remove_file(&vault_path);
     }
 }
