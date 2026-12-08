@@ -39,25 +39,31 @@ candle-nn = "0.11.0"
 # (`geometry`); the screen sensor, NaFlex patches and the SigLIP2 screen encoder are louis-vision's `lv-screen` (Tier 1),
 # pinned below to the revision that pins this premium-discount revision, so both resolve one premium-discount-sds.
 # Pinned by revision; to build against a checkout next to this one, uncomment the [patch] section at the end.
-premium-discount-identity = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-verdict = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-nav = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-schema = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-filter = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-mcp-protocol = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-mcp = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-sds = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-manifest = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-nlp = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0", default-features = false }
-premium-discount-nms = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
+premium-discount-identity = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-verdict = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-nav = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-schema = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-filter = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-mcp-protocol = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-mcp = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-sds = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-manifest = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-nlp = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44", default-features = false }
+premium-discount-nms = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
 # Window math is used without its Win32 lookup (feature `win32`); turn it on where an app needs it
-premium-discount-window = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0", default-features = false }
-premium-discount-relay = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-premium-discount-quant = { git = "https://github.com/Qntology/premium-discount", rev = "1e177dc465b217acc9e186d901e3fef2942358d0" }
-# louis-vision Tier 1 unified libraries (screen vision + SDS avatar schema + avatar core)
-lv-screen = { git = "https://github.com/Qntology/louis-vision", rev = "bd2db7d9a643f0f8f96f4fbf41a6aa0586b4531c" }
-lv-sds = { git = "https://github.com/Qntology/louis-vision", rev = "bd2db7d9a643f0f8f96f4fbf41a6aa0586b4531c" }
-lv-avatar = { git = "https://github.com/Qntology/louis-vision", rev = "bd2db7d9a643f0f8f96f4fbf41a6aa0586b4531c" }
+premium-discount-window = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44", default-features = false }
+premium-discount-relay = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-quant = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+premium-discount-distill = { git = "https://github.com/Qntology/premium-discount", rev = "584a4558a6750bd7ab0e529305b872c287d40a44" }
+# louis-vision Tier 1 unified libraries (screen vision + SDS avatar schema + avatar core + cascade/planar/agent)
+lv-screen = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551" }
+lv-sds = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551" }
+lv-avatar = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551" }
+lv-core = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551" }
+lv-router = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551", default-features = false }
+lv-spatial = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551" }
+lv-planar = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551", default-features = false, features = ["screen"] }
+lv-agent = { git = "https://github.com/Qntology/louis-vision", rev = "7b8dd8b7a89dee88a32ca1aec5a26e00f11d1551" }
 
 [profile.release]
 opt-level = 3

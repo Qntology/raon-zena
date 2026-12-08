@@ -276,6 +276,124 @@ impl LlmJob {
 /// Loads a backend when it is first needed.
 pub type Loader = Box<dyn Fn() -> anyhow::Result<Box<dyn LlmBackend>> + Send>;
 
+/// Step 1 small-summary engine selection (Doc 3 Rule 1): `Raon-1-nano` holds a fixed Hangul+ASCII
+/// kept vocabulary, so non-Hangul/non-ASCII Core-12 scripts route to `Qwen3.5-0.8B` (`Nano08B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Step1SummaryEngine {
+    Raon1Nano,
+    Qwen35Nano08B,
+}
+
+#[allow(dead_code)]
+impl Step1SummaryEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Raon1Nano => "raon-1-nano",
+            Self::Qwen35Nano08B => "qwen3.5-0.8b",
+        }
+    }
+}
+
+/// Returns `true` when every non-whitespace char is ASCII, Hangul, or shared punctuation.
+#[allow(dead_code)]
+pub fn is_hangul_or_ascii(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || c.is_ascii()
+            || ('\u{AC00}'..='\u{D7A3}').contains(&c)
+            || ('\u{1100}'..='\u{11FF}').contains(&c)
+            || ('\u{3130}'..='\u{318F}').contains(&c)
+            || matches!(
+                c,
+                '·' | '—' | '–' | '…' | '₩' | '→' | '←' | '▲' | '▼' | '“' | '”' | '‘' | '’'
+            )
+    })
+}
+
+/// Returns `true` when non-Core-12 Tier-2 script ranges (`ru/uk`, `th`, `hi`, `el`, `he`) appear (Doc 3 Rule 5).
+#[allow(dead_code)]
+pub fn has_tier2_fallback_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        ('\u{0400}'..='\u{04FF}').contains(&c)
+            || ('\u{0E00}'..='\u{0E7F}').contains(&c)
+            || ('\u{0900}'..='\u{097F}').contains(&c)
+            || ('\u{0370}'..='\u{03FF}').contains(&c)
+            || ('\u{0590}'..='\u{05FF}').contains(&c)
+    })
+}
+
+#[allow(dead_code)]
+pub fn select_step1_summary_engine(text: &str) -> Step1SummaryEngine {
+    if is_hangul_or_ascii(text) {
+        Step1SummaryEngine::Raon1Nano
+    } else {
+        Step1SummaryEngine::Qwen35Nano08B
+    }
+}
+
+/// Outcome of Track B-2 pre-VLM readability gate + cascade step + GPU-lease-aware precision routing
+/// (Doc 3 Rules 3, 4, 5).
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub enum TrackB2GateOutcome {
+    BlockedReposition(lv_planar::gate::ApproachForRead),
+    Routed {
+        step: lv_core::qwen35::CascadeStep,
+        precision: lv_core::qwen35::QwenPrecision,
+        sds_scope_key: String,
+    },
+}
+
+/// Runs the pre-VLM `ApproachForRead` gate (0 VLM calls on illegible crops), pins Tier-2 scripts to
+/// `Step2Base2B`, reserves `DEFAULT_COEXIST_MARGIN_BYTES` (512 MiB) under `CoexistSim`, and suffixes the
+/// SDS scope key with `quant_fingerprint_suffix()`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn route_track_b2_cascade(
+    base_sds_scope: &str,
+    text_hint: &str,
+    patch3d: &lv_spatial::planar::PlanarPatch3D,
+    intr: &lv_spatial::camera::Intrinsics,
+    pose: &lv_spatial::camera::Pose,
+    gate_cfg: &lv_planar::gate::ReadabilityGateCfg,
+    ambiguous_margin_only: bool,
+    needs_crop_escalation: bool,
+    dev: &lv_core::device::RuntimeDeviceSummary,
+    free_vram_bytes: u64,
+    has_runtime_q8_0: bool,
+    coord: &lv_router::cross_app_coord::CrossAppCoordinator,
+) -> TrackB2GateOutcome {
+    if let lv_planar::gate::ReadabilityVerdict::NeedReposition(approach) =
+        lv_planar::gate::evaluate_readability(patch3d, intr, pose, gate_cfg)
+    {
+        return TrackB2GateOutcome::BlockedReposition(approach);
+    }
+    let step = lv_core::qwen35::select_cascade_step(
+        ambiguous_margin_only,
+        has_tier2_fallback_script(text_hint),
+        needs_crop_escalation,
+    );
+    let precision = match coord.gpu_lease {
+        lv_router::cross_app_coord::GpuLeaseState::StagePinnedLock { .. } => {
+            lv_core::qwen35::QwenPrecision::Q4Km
+        }
+        lv_router::cross_app_coord::GpuLeaseState::CoexistSim => {
+            let eff_free =
+                free_vram_bytes.saturating_sub(lv_core::residency::DEFAULT_COEXIST_MARGIN_BYTES);
+            lv_core::qwen35::select_heavy4b_precision(dev, eff_free, has_runtime_q8_0)
+        }
+        lv_router::cross_app_coord::GpuLeaseState::LouisExclusive => {
+            lv_core::qwen35::select_heavy4b_precision(dev, free_vram_bytes, has_runtime_q8_0)
+        }
+    };
+    let sds_scope_key = format!("{base_sds_scope}{}", precision.quant_fingerprint_suffix());
+    TrackB2GateOutcome::Routed {
+        step,
+        precision,
+        sds_scope_key,
+    }
+}
+
 /// Runs a backend on its own thread; at most one job in flight (new Lv3 requests are dropped
 /// while busy — the reaction router has already rate-limited them).
 pub struct LlmWorker {
@@ -616,6 +734,132 @@ mod tests {
             loads.load(Ordering::SeqCst),
             2,
             "unloaded while idle, loaded again for the next request"
+        );
+    }
+
+    #[test]
+    fn step1_routes_hangul_ascii_to_raon_and_non_hangul_core12_to_nano08b() {
+        assert_eq!(
+            select_step1_summary_engine("우측 사다리 지름길 Route A-1"),
+            Step1SummaryEngine::Raon1Nano
+        );
+        assert_eq!(
+            select_step1_summary_engine("右側の梯子ルート"),
+            Step1SummaryEngine::Qwen35Nano08B
+        );
+        assert_eq!(
+            select_step1_summary_engine("Résumé du parcours"),
+            Step1SummaryEngine::Qwen35Nano08B
+        );
+    }
+
+    #[test]
+    fn track_b2_cascade_blocks_illegible_pins_tier2_enforces_coexist_margin_and_isolates_sds_scope() {
+        let intr = lv_spatial::camera::Intrinsics::pinhole(1280, 720, 60.0);
+        let pose = lv_spatial::camera::Pose::at_pos(0.0, 1.6, 0.0);
+        let cfg = lv_planar::gate::ReadabilityGateCfg::default();
+        let obs = lv_spatial::egoexo::ViewObs {
+            origin: [0.0, 1.6, 0.0],
+            point: [0.0, 1.0, 1.5],
+            sigma_z: 0.005,
+            sigma_theta: 0.002,
+            weight: 1.0,
+        };
+        let mut patch = lv_spatial::planar::PlanarPatch3D {
+            center_w: [0.0, 1.0, 1.5],
+            normal_w: [0.0, 0.0, -1.0],
+            tangent_u_w: [1.0, 0.0, 0.0],
+            tangent_v_w: [0.0, 1.0, 0.0],
+            width_mm: 210.0,
+            height_mm: 297.0,
+            form_factor: lv_spatial::planar::PhysicalFormFactor::IsoA4,
+            hint: lv_spatial::planar::SurfaceClassHint::PaperDocument,
+            corners_w: [[0.0; 3]; 4],
+            corners_px: [[200.0, 100.0], [1000.0, 100.0], [1000.0, 600.0], [200.0, 600.0]],
+            effective_px_per_mm_u: 1.5,
+            effective_px_per_mm_v: 6.0,
+            view_cos: 0.95,
+            depth_hole_frac: 0.0,
+            plane_rmse_m: 0.001,
+            sigma_z_m: 0.002,
+            inliers: 128,
+            view_obs: obs,
+        };
+        let dev = lv_core::device::RuntimeDeviceSummary {
+            backend_kind: lv_core::device::RuntimeBackendKind::Vulkan,
+            runtime_ordinal: 0,
+            pci_bus_id: None,
+            device_uuid: None,
+            total_vram_bytes: Some(8 * 1024 * 1024 * 1024),
+            is_unified_memory: false,
+            is_software_adapter: false,
+        };
+        let mut coord = lv_router::cross_app_coord::CrossAppCoordinator::default();
+
+        let blocked = route_track_b2_cascade(
+            "scope:nav",
+            "Invoice Total",
+            &patch,
+            &intr,
+            &pose,
+            &cfg,
+            false,
+            true,
+            &dev,
+            5_000 << 20,
+            true,
+            &coord,
+        );
+        assert!(matches!(blocked, TrackB2GateOutcome::BlockedReposition(_)));
+
+        patch.effective_px_per_mm_u = 6.0;
+        let tier2 = route_track_b2_cascade(
+            "scope:nav",
+            "Накладная №123",
+            &patch,
+            &intr,
+            &pose,
+            &cfg,
+            false,
+            true,
+            &dev,
+            5_000 << 20,
+            true,
+            &coord,
+        );
+        assert_eq!(
+            tier2,
+            TrackB2GateOutcome::Routed {
+                step: lv_core::qwen35::CascadeStep::Step2Base2B,
+                precision: lv_core::qwen35::QwenPrecision::Q8_0,
+                sds_scope_key: "scope:nav|q=q8_0".to_string(),
+            }
+        );
+
+        // Under CoexistSim, subtracting DEFAULT_COEXIST_MARGIN_BYTES (512 MiB) from 5000 MiB drops
+        // effective free VRAM to 4488 MiB (< 4608 MiB), falling back cleanly to Q4Km with isolated scope.
+        coord.enter_coexist_sim();
+        let coexist = route_track_b2_cascade(
+            "scope:nav",
+            "성문 우회 경로",
+            &patch,
+            &intr,
+            &pose,
+            &cfg,
+            false,
+            true,
+            &dev,
+            5_000 << 20,
+            true,
+            &coord,
+        );
+        assert_eq!(
+            coexist,
+            TrackB2GateOutcome::Routed {
+                step: lv_core::qwen35::CascadeStep::Step3Heavy4B,
+                precision: lv_core::qwen35::QwenPrecision::Q4Km,
+                sds_scope_key: "scope:nav|q=q4km".to_string(),
+            }
         );
     }
 }
