@@ -215,6 +215,7 @@ fn calibrate_v2() {
                     residual: 0.0,
                     lexical_weight,
                     lexical_floor,
+                    none_class: None,
                 };
                 r.set_selection(&lex, Selection::Assign(cfg));
                 let rep = evaluate(&format!("a{accept:.2} m{margin:.2} lw{lexical_weight:.2} lf{lexical_floor:.1}"), &r);

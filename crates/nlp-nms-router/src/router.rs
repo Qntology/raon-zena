@@ -366,6 +366,7 @@ pub const GRANITE_ASSIGN: AssignConfig = AssignConfig {
     residual: 0.0,
     lexical_weight: 0.5,
     lexical_floor: 0.5,
+    none_class: None,
 };
 /// Semantic NMS duplicate floor in the granite space (unrelated short phrases sit higher than in the hashed space).
 pub const GRANITE_BASE_TAU: f32 = 0.85;
@@ -817,6 +818,7 @@ mod tests {
                 residual: 0.0,
                 lexical_weight: 0.0,
                 lexical_floor: 0.5,
+                none_class: None,
             }),
             ..Models::v1()
         }
