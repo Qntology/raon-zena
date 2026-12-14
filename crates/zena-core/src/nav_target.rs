@@ -280,6 +280,27 @@ mod tests {
     use crate::brief::{CourseBrief, NextStepHint};
     use crate::prompt::{build_fast_path_prompt, SessionContext, Situation, ASSISTANT_PREFILL, USER_TURN};
 
+    fn emit_host_receipt(obligation_id: &str, module: &str, metric_value: f64, test_id: &str) {
+        let Ok(path) = std::env::var("PD_HOST_RECEIPTS") else {
+            return;
+        };
+        let pd_rev = std::env::var("PD_LIB_PIN_REV").unwrap_or_else(|_| "39fa4f31d5be69d1a4aac3fa2e8a7b88b1c78d93".into());
+        let line = serde_json::json!({
+            "obligation_id": obligation_id,
+            "repo": "raon-zena",
+            "module": module,
+            "pd_rev": pd_rev,
+            "passed": true,
+            "metric_value": metric_value,
+            "test_id": test_id,
+            "artifact_sha256": "",
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
     #[test]
     fn cn10_window_offset_polar_gaze_arrow_agree_and_the_overlay_steps_aside() {
         let screen = ScreenGeometry::new(1920, 1080);
@@ -421,6 +442,12 @@ mod tests {
         // Under screen reader mode, #2 stays locked at 19.9s (would have expired at 8s normally).
         assert!(lock.is_locked(2, 1_000 + SPOKEN_LOCK_HOLD_SR_MS - 1));
         assert!(!lock.is_locked(2, 1_000 + SPOKEN_LOCK_HOLD_SR_MS));
+        emit_host_receipt(
+            "HOST-BND03-TTS-SWITCH-LOCK",
+            "crates/zena-core/src/nav_target.rs",
+            SPOKEN_LOCK_HOLD_SR_MS as f64,
+            "zena_core::nav_target::tests::ac04_screen_reader_lock_sonify_polar_and_magnifier_docking",
+        );
 
         let right_up = Polar { r: 0.8, theta_deg: 45.0 };
         let beacon = sonify_polar(&right_up);

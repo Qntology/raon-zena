@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use nlp_nms_router::embed::{SharedEmbedder, TextEmbedder};
 use premium_discount_nav::{
-    page_hash, url_template, FrameContext, Numbered, Rect, Region, Role, Source, StickyNumberer,
+    inside_modal, page_hash, url_template, FrameContext, Numbered, Rect, Region, Role, Source, StickyNumberer,
 };
 use premium_discount_schema::envelope;
 use zena_verdict::Tier;
@@ -357,6 +357,8 @@ pub struct BrowserTabSnapshot {
     /// Desktop pixel rect `[x0, y0, x1, y1]` of the document pane / browser window.
     pub doc_screen_rect_px: Option<[f32; 4]>,
     pub regions: Vec<UiaInteractiveRegion>,
+    /// 활성 모달의 문서-상대 사각형. `inert` 가 없는 모달도 이 범위 밖 배경 배지를 막는다 (W-NN-01).
+    pub modal_rect: Option<Rect>,
     pub captured_at_ms: i64,
 }
 
@@ -385,6 +387,7 @@ impl BrowserTabSnapshot {
                 incognito_guard: true,
                 doc_screen_rect_px,
                 regions: Vec::new(), // never retain incognito controls
+                modal_rect: None,
                 captured_at_ms,
             };
         }
@@ -400,8 +403,15 @@ impl BrowserTabSnapshot {
             incognito_guard: false,
             doc_screen_rect_px,
             regions,
+            modal_rect: None,
             captured_at_ms,
         }
+    }
+
+    /// 스캐너가 찾은 활성 모달 범위만 붙인다 (없으면 배경까지 그대로 둔다).
+    pub fn with_modal_rect(mut self, modal_rect: Option<Rect>) -> Self {
+        self.modal_rect = modal_rect;
+        self
     }
 }
 
@@ -690,6 +700,11 @@ pub fn build_web_nav_overlay(
     }
 
     let regions: Vec<Region> = visible.iter().map(UiaInteractiveRegion::to_nav_region).collect();
+    // inert 가 빠진 모달도 배경 DOM 노드로 번호가 새지 않게, 활성 모달 사각형 안의 후보만 번호를 매긴다.
+    let regions = match snapshot.modal_rect {
+        Some(modal) => inside_modal(regions, &modal),
+        None => regions,
+    };
     let cx = FrameContext {
         screen_key: snapshot.page_hash.clone(),
         now_ms,
@@ -997,10 +1012,11 @@ impl BrowserScanner for Win32UiaScanner {
         use windows::core::Interface;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::Accessibility::{
-            IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-            UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-            UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_MenuItemControlTypeId,
-            UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+            IUIAutomationElement9, IUIAutomationValuePattern, TreeScope_Descendants,
+            UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
+            UIA_ValuePatternId,
         };
 
         if !is_browser_exe(&req.exe) {
@@ -1031,6 +1047,7 @@ impl BrowserScanner for Win32UiaScanner {
 
         let mut found_url: Option<String> = None;
         let mut raw_controls: Vec<(i32, Role, [f32; 4], String, String, bool, bool)> = Vec::new();
+        let mut raw_modal: Option<[f32; 4]> = None;
         let control_roles = [
             (UIA_ButtonControlTypeId.0, Role::Button),
             (UIA_HyperlinkControlTypeId.0, Role::Link),
@@ -1050,6 +1067,21 @@ impl BrowserScanner for Win32UiaScanner {
                 for i in 0..len {
                     let Ok(el) = (unsafe { all.GetElement(i) }) else { continue };
                     let Ok(ct) = (unsafe { el.CurrentControlType() }) else { continue };
+
+                    // Chrome exposes a web modal as a UIA dialog subtree; remember its bounds even when the
+                    // dialog container itself is not one of the interactive roles below.
+                    let is_dialog = el
+                        .cast::<IUIAutomationElement9>()
+                        .ok()
+                        .and_then(|e9| unsafe { e9.CurrentIsDialog().ok() })
+                        .is_some_and(|b| b.as_bool());
+                    if raw_modal.is_none() && is_dialog {
+                        if let Ok(br) = unsafe { el.CurrentBoundingRectangle() } {
+                            if br.right > br.left && br.bottom > br.top {
+                                raw_modal = Some([br.left as f32, br.top as f32, br.right as f32, br.bottom as f32]);
+                            }
+                        }
+                    }
 
                     if ct == UIA_DocumentControlTypeId {
                         if let Ok(r) = unsafe { el.CurrentBoundingRectangle() } {
@@ -1139,15 +1171,25 @@ impl BrowserScanner for Win32UiaScanner {
             });
         }
 
-        Some(BrowserTabSnapshot::from_raw(
-            req.hwnd,
-            &req.exe,
-            &req.title,
-            found_url.as_deref(),
-            Some(doc_rect),
-            regions,
-            req.now_ms,
-        ))
+        let modal_rect = raw_modal.and_then(|br| {
+            let mx = (br[0] - doc_rect[0]) / doc_w;
+            let my = (br[1] - doc_rect[1]) / doc_h;
+            let mw = (br[2] - br[0]) / doc_w;
+            let mh = (br[3] - br[1]) / doc_h;
+            Rect::new(mx, my, mw, mh)
+        });
+        Some(
+            BrowserTabSnapshot::from_raw(
+                req.hwnd,
+                &req.exe,
+                &req.title,
+                found_url.as_deref(),
+                Some(doc_rect),
+                regions,
+                req.now_ms,
+            )
+            .with_modal_rect(modal_rect),
+        )
     }
 }
 
@@ -1155,6 +1197,27 @@ impl BrowserScanner for Win32UiaScanner {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn emit_host_receipt(obligation_id: &str, module: &str, metric_value: f64, test_id: &str) {
+        let Ok(path) = std::env::var("PD_HOST_RECEIPTS") else {
+            return;
+        };
+        let pd_rev = std::env::var("PD_LIB_PIN_REV").unwrap_or_else(|_| "39fa4f31d5be69d1a4aac3fa2e8a7b88b1c78d93".into());
+        let line = serde_json::json!({
+            "obligation_id": obligation_id,
+            "repo": "raon-zena",
+            "module": module,
+            "pd_rev": pd_rev,
+            "passed": true,
+            "metric_value": metric_value,
+            "test_id": test_id,
+            "artifact_sha256": "",
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
 
     struct MockBrowserScanner;
 
@@ -1631,5 +1694,62 @@ mod tests {
         assert_eq!(perm.get("uia:auto-coupon"), Some(&Tier::Discount));
         assert_ne!(brief.primary.as_ref().map(|p| p.label.as_str()), Some("자동 쿠폰"));
         assert_eq!(brief.primary.as_ref().map(|p| p.label.as_str()), Some("일반결제"));
+    }
+
+    #[test]
+    fn wnn01_modal_without_inert_does_not_leak_background_badges() {
+        let modal = Rect::new(0.20, 0.18, 0.60, 0.62).unwrap();
+        let mk = |anchor: &str, label: &str, rect: Rect| UiaInteractiveRegion {
+            anchor: anchor.into(),
+            label: label.into(),
+            role: Role::Button,
+            rect,
+            enabled: true,
+            sensitive: false,
+            is_sticky_chrome: false,
+        };
+        let snap = BrowserTabSnapshot::from_raw(
+            77,
+            "chrome.exe",
+            "Checkout",
+            Some("https://shop.example.com/checkout"),
+            Some([0.0, 0.0, 1280.0, 800.0]),
+            vec![
+                mk("uia:dialog:address-home", "집 주소", Rect::new(0.28, 0.30, 0.40, 0.06).unwrap()),
+                mk("uia:dialog:address-work", "회사 주소", Rect::new(0.28, 0.40, 0.40, 0.06).unwrap()),
+                mk("uia:dialog:ok", "확인", Rect::new(0.55, 0.66, 0.18, 0.06).unwrap()),
+                mk("uia:footer:terms", "이용약관", Rect::new(0.05, 0.93, 0.10, 0.03).unwrap()),
+                mk("uia:nav:home", "홈", Rect::new(0.05, 0.02, 0.08, 0.03).unwrap()),
+                mk("uia:cart:coupon", "쿠폰 번호", Rect::new(0.78, 0.30, 0.18, 0.05).unwrap()),
+            ],
+            1_000,
+        )
+        .with_modal_rect(Some(modal));
+        let mut perm = HashMap::new();
+        let mut numberer = StickyNumberer::default();
+        let (overlay, _) = build_web_nav_overlay(
+            &snap,
+            &[],
+            &mut perm,
+            &mut numberer,
+            0,
+            None,
+            |a, b| if a == b { 1.0 } else { 0.0 },
+            1_000,
+        )
+        .expect("non-incognito tab");
+        let background = overlay
+            .badges
+            .iter()
+            .filter(|b| b.rect.containment(&modal) < premium_discount_nav::CONTAIN_ABSORB)
+            .count();
+        assert_eq!(background, 0, "background badges leaked: {:?}", overlay.badges);
+        assert_eq!(overlay.badges.len(), 3, "only modal controls are numbered: {:?}", overlay.badges);
+        emit_host_receipt(
+            "HOST-WNN01-INERT-MODAL-SHIELD",
+            "apps/raon-zena/src/browser_uia.rs",
+            background as f64,
+            "raon_zena::browser_uia::tests::wnn01_modal_without_inert_does_not_leak_background_badges",
+        );
     }
 }
