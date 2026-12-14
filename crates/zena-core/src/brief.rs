@@ -626,6 +626,28 @@ mod tests {
         }
     }
 
+    /// `contracts/host_obligations_v1.json` 영수증 한 줄. `PD_HOST_RECEIPTS` 가 없으면 시험만 하고 쓰지 않는다.
+    pub(crate) fn emit_host_receipt(obligation_id: &str, module: &str, metric_value: f64, test_id: &str) {
+        let Ok(path) = std::env::var("PD_HOST_RECEIPTS") else {
+            return;
+        };
+        let pd_rev = std::env::var("PD_LIB_PIN_REV").unwrap_or_else(|_| "39fa4f31d5be69d1a4aac3fa2e8a7b88b1c78d93".into());
+        let line = serde_json::json!({
+            "obligation_id": obligation_id,
+            "repo": "raon-zena",
+            "module": module,
+            "pd_rev": pd_rev,
+            "passed": true,
+            "metric_value": metric_value,
+            "test_id": test_id,
+            "artifact_sha256": "",
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
     #[test]
     fn splits_inside_one_second_are_the_same_pace() {
         assert_eq!(split_phrase("내 최고", 999), "내 최고와 동등");
@@ -1017,5 +1039,47 @@ mod tests {
             ..premium()
         };
         assert_eq!(ahead.split_summary(), vec!["타인 평균보다 3.0초 빠름"]);
+    }
+
+    #[test]
+    fn bn_d03_high_magnification_course_brief_overlay_iou_stays_clear() {
+        use premium_discount_window::{dock_clear_of, dock_position, PxRect, Stage, WorkArea};
+
+        fn overlay_px(p: premium_discount_window::Position, size: premium_discount_window::Size, scale: f64) -> PxRect {
+            let (w, h) = ((size.width as f64 * scale).round() as i32, (size.height as f64 * scale).round() as i32);
+            PxRect::new(p.x, p.y, p.x + w, p.y + h)
+        }
+        fn iou(a: PxRect, b: PxRect) -> f64 {
+            let inter = a.intersect(b).map_or(0, PxRect::area) as f64;
+            let union = (a.area() + b.area()) as f64 - inter;
+            if union <= 0.0 { 0.0 } else { inter / union }
+        }
+
+        let area = WorkArea { x: 0, y: 0, width: 2560, height: 1392 };
+        let (scale, zoom) = (1.5, 4.0);
+        let (vw, vh) = ((2560.0 / zoom) as i32, (1440.0 / zoom) as i32);
+        let view = |cx: i32, cy: i32| {
+            let (l, t) = ((cx - vw / 2).clamp(0, 2560 - vw), (cy - vh / 2).clamp(0, 1392 - vh));
+            PxRect::new(l, t, l + vw, t + vh)
+        };
+        let (mut worst, mut worst_fixed) = (0f64, 0f64);
+        for stage in [Stage::Pill, Stage::Feed] {
+            for gx in 0..6 {
+                for gy in 0..5 {
+                    let v = view(gx * 2560 / 5, gy * 1392 / 4);
+                    let clear = overlay_px(dock_clear_of(stage.size(), area, scale, &[v]), stage.size(), scale);
+                    let fixed = overlay_px(dock_position(stage.size(), area, scale), stage.size(), scale);
+                    worst = worst.max(iou(clear, v));
+                    worst_fixed = worst_fixed.max(iou(fixed, v));
+                }
+            }
+        }
+        assert!(worst <= 0.05, "dock_clear_of overlay IoU {worst:.4} (fixed dock {worst_fixed:.4})");
+        emit_host_receipt(
+            "HOST-BND03-BRIEF-IOU",
+            "crates/zena-core/src/brief.rs",
+            worst,
+            "zena_core::brief::tests::bn_d03_high_magnification_course_brief_overlay_iou_stays_clear",
+        );
     }
 }
