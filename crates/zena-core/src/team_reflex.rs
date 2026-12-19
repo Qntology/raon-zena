@@ -146,6 +146,112 @@ impl TeamReflexClient {
     }
 }
 
+/// 팀 반사 승격 최소 독립 세션 수 (CN3-07).
+pub const TEAM_REFLEX_MIN_SESSIONS: usize = 3;
+/// 팀 반사 승격 최소 합산 유효 표본 크기 (CN3-07, 상관 매크로 블록 차단).
+pub const TEAM_REFLEX_MIN_ESS: f64 = 2.5;
+/// 즉시 철회 거부 횟수 (CN3-07, CN2-74).
+pub const TEAM_REFLEX_MAX_REJECTIONS: u32 = 2;
+
+/// 반사 라인 위생 스크러버 (CN3-07, CN2-76). 0x 해시·이메일·전화번호 PII·정답 슬롯
+/// 직접 유출이 있으면 승격을 거부한다.
+pub fn reflex_line_is_clean(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    // 0x + 40 hex 해시 유출.
+    if let Some(pos) = lower.find("0x") {
+        let tail: String = lower[pos + 2..].chars().take(40).collect();
+        if tail.len() == 40 && tail.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    // 이메일 PII.
+    if lower.split_whitespace().any(|w| {
+        w.contains('@') && w.split('@').nth(1).is_some_and(|d| d.contains('.'))
+    }) {
+        return false;
+    }
+    // 전화번호 PII (9자리 이상 연속 숫자).
+    let mut run = 0usize;
+    for c in line.chars() {
+        if c.is_ascii_digit() {
+            run += 1;
+            if run >= 9 {
+                return false;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    // 정답 슬롯 직접 유출 ("정답 N번" / "answer slot N").
+    if (lower.contains("정답") || lower.contains("answer"))
+        && line.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    true
+}
+
+/// 독립 세션 accepts 로부터 합산 ESS 를 낸다 (CN3-07). 동일 토큰의 반복 수락은 한 세션으로
+/// 접고, 상관 매크로 블록은 정칙화 Ising 역행렬로 수축한다. `corr` 이 독립 세션 수와 맞지
+/// 않으면 독립(단위 행렬)으로 간주한다.
+pub fn team_reflex_ess(accepts: &[premium_discount_schema::AnonymousAcceptance], corr: &[Vec<f64>]) -> f64 {
+    use std::collections::BTreeSet;
+    let distinct: BTreeSet<&str> = accepts
+        .iter()
+        .filter(|a| !a.token_hash.is_empty())
+        .map(|a| a.token_hash.as_str())
+        .collect();
+    let m = distinct.len();
+    if m == 0 {
+        return 0.0;
+    }
+    let counts = vec![1u32; m];
+    let identity: Vec<Vec<f64>> = (0..m)
+        .map(|i| (0..m).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+        .collect();
+    let corr_use = if corr.len() == m && corr.iter().all(|r| r.len() == m) { corr } else { &identity };
+    premium_discount_sds::ising_saturated_ess(&counts, corr_use, premium_discount_sds::ISING_LAMBDA)
+}
+
+/// 팀 반사 승격 게이트 (CN3-07). 코디네이터의 quorum/canary 위에 ESS·K-OPSD·스크럽을 더한다.
+pub fn promotion_gate_ok(
+    candidate: &premium_discount_schema::ReflexCandidate,
+    ess: f64,
+    k_opsd_verified: bool,
+    line: &str,
+) -> bool {
+    candidate.independent_accepts() >= TEAM_REFLEX_MIN_SESSIONS
+        && ess >= TEAM_REFLEX_MIN_ESS
+        && k_opsd_verified
+        && candidate.condition_disjoint_ok
+        && candidate.polarity_conflicts == 0
+        && candidate.receipt_clean
+        && reflex_line_is_clean(line)
+}
+
+/// 거부 누적 추적기 (CN3-07). 동일 계보에서 2회 거부되면 즉시 철회 신호를 낸다.
+#[derive(Debug, Clone, Default)]
+pub struct TeamReflexRejectionTracker {
+    counts: BTreeMap<String, u32>,
+}
+
+impl TeamReflexRejectionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 거부 기록. 2회째에 true(즉시 철회)를 반환한다.
+    pub fn note_rejection(&mut self, lineage_id: &str) -> bool {
+        let c = self.counts.entry(lineage_id.to_string()).or_insert(0);
+        *c += 1;
+        *c >= TEAM_REFLEX_MAX_REJECTIONS
+    }
+
+    pub fn is_revoked(&self, lineage_id: &str) -> bool {
+        self.counts.get(lineage_id).copied().unwrap_or(0) >= TEAM_REFLEX_MAX_REJECTIONS
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +362,118 @@ mod tests {
             client.lookup("app://game", "boss", Some("phase-2")).unwrap().line,
             "dodge"
         );
+    }
+
+    fn gate_candidate(sessions: usize) -> ReflexCandidate {
+        ReflexCandidate {
+            header: ArtifactHeader {
+                schema_version: 1,
+                kind: ArtifactKind::ReflexRule,
+                recipe: "org-xsd/1".into(),
+                scope: scope(),
+                lineage_id: "lineage-a".into(),
+                generation: 1,
+                parent_generation: None,
+                payload_sha256: "cd".repeat(32),
+            },
+            accepts: (0..sessions)
+                .map(|i| AnonymousAcceptance { epoch: 5, token_hash: format!("t{i}"), accepted_at_ms: i as u64 })
+                .collect(),
+            condition_disjoint_ok: true,
+            polarity_conflicts: 0,
+            receipt_clean: true,
+        }
+    }
+
+    fn corr(m: usize, off: f64) -> Vec<Vec<f64>> {
+        (0..m).map(|i| (0..m).map(|j| if i == j { 1.0 } else { off }).collect()).collect()
+    }
+
+    /// CN3-07: 단일 오염 세션 전파 0건, 독립 3세션 + K-OPSD 정상 승격.
+    #[test]
+    fn team_reflex_gate_blocks_single_session_and_promotes_independent_three() {
+        // 단일 세션 5회 반복 → 독립 1 < 3.
+        let mut single = gate_candidate(1);
+        single.accepts = (0..5).map(|i| AnonymousAcceptance { epoch: 5, token_hash: "same".into(), accepted_at_ms: i }).collect();
+        let ess_single = team_reflex_ess(&single.accepts, &corr(1, 0.0));
+        assert!(!promotion_gate_ok(&single, ess_single, true, "dodge"), "단일 오염 세션 전파 차단");
+
+        // 독립 3세션 + K-OPSD → 승격.
+        let three = gate_candidate(3);
+        let ess3 = team_reflex_ess(&three.accepts, &corr(3, 0.0));
+        assert!(ess3 >= TEAM_REFLEX_MIN_ESS, "독립 3세션 ESS={ess3}");
+        assert!(promotion_gate_ok(&three, ess3, true, "dodge"));
+        // K-OPSD 미검증 → 거부.
+        assert!(!promotion_gate_ok(&three, ess3, false, "dodge"));
+    }
+
+    /// CN3-07: 상관 매크로 4인 블록은 ESS 수축으로 승격 차단.
+    #[test]
+    fn team_reflex_gate_blocks_correlated_macro_block() {
+        let macro4 = gate_candidate(4);
+        let ess = team_reflex_ess(&macro4.accepts, &corr(4, 0.95));
+        assert!(ess < TEAM_REFLEX_MIN_ESS, "상관 블록 ESS={ess} < 2.5");
+        assert!(!promotion_gate_ok(&macro4, ess, true, "dodge"));
+    }
+
+    /// CN3-07: PII·0x 해시·정답 슬롯 유출 라인은 승격 거부.
+    #[test]
+    fn team_reflex_gate_scrubs_pii_and_answer_leak() {
+        assert!(reflex_line_is_clean("보스 2페이즈에서 구르기"));
+        assert!(!reflex_line_is_clean("hash 0x7404358246d491ed2f9dac694f7dea789037424c"));
+        assert!(!reflex_line_is_clean("contact user@example.com"));
+        assert!(!reflex_line_is_clean("call 01012345678"));
+        assert!(!reflex_line_is_clean("정답 3번"));
+        let three = gate_candidate(3);
+        let ess = team_reflex_ess(&three.accepts, &corr(3, 0.0));
+        assert!(!promotion_gate_ok(&three, ess, true, "정답 3번"));
+    }
+
+    /// CN3-07: 2회 거부 시 즉시 철회.
+    #[test]
+    fn team_reflex_two_rejections_revoke() {
+        let mut tracker = TeamReflexRejectionTracker::new();
+        assert!(!tracker.note_rejection("lineage-a"));
+        assert!(!tracker.is_revoked("lineage-a"));
+        assert!(tracker.note_rejection("lineage-a"), "2회째 즉시 철회");
+        assert!(tracker.is_revoked("lineage-a"));
+    }
+
+    /// CN3-07: ReflexCompiler 실제 설치 경로가 승격 게이트와 2회 거부 철회를 강제한다.
+    #[test]
+    fn coach_compiler_enforces_team_gate_and_revocation() {
+        let candidate = gate_candidate(3);
+        let ess = team_reflex_ess(&candidate.accepts, &corr(3, 0.0));
+        let template = ReflexTemplate {
+            cc: "app://game".into(),
+            screen_key: "boss".into(),
+            anchor: Some("phase-2".into()),
+            line: "dodge".into(),
+            point_at: Some(3),
+            verified_accepts: 0,
+            distilled: false,
+        };
+        let mut compiler = ReflexCompiler::new();
+        assert!(!compiler.try_promote_team_template(&candidate, ess, false, template.clone()));
+        assert!(compiler.lookup("app://game", "boss", Some("phase-2")).is_none());
+        assert!(compiler.try_promote_team_template(&candidate, ess, true, template));
+        assert!(compiler.lookup("app://game", "boss", Some("phase-2")).is_some());
+
+        let mut tracker = TeamReflexRejectionTracker::new();
+        assert!(!compiler.revoke_team_template_on_rejection(
+            &mut tracker,
+            "lineage-a",
+            "app://game",
+            "boss",
+            Some("phase-2"),
+        ));
+        assert!(compiler.revoke_team_template_on_rejection(
+            &mut tracker,
+            "lineage-a",
+            "app://game",
+            "boss",
+            Some("phase-2"),
+        ));
+        assert!(compiler.lookup("app://game", "boss", Some("phase-2")).is_none());
     }
 }
