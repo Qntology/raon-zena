@@ -86,6 +86,25 @@ debug = false
 candle-core = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "b1aca5d13a68698f9861d80acae38c16b140eefd" }
 candle-nn = { git = "https://github.com/Qntology/candle-rocm-vulkan", rev = "b1aca5d13a68698f9861d80acae38c16b140eefd" }
 
+# Local cross-workspace integration for OrgXSD. Release pins are updated after
+# the shared contracts are frozen.
+[patch."https://github.com/Qntology/premium-discount"]
+premium-discount-identity    = { path = "../premium-discount/crates/premium-discount-identity" }
+premium-discount-verdict     = { path = "../premium-discount/crates/premium-discount-verdict" }
+premium-discount-nav         = { path = "../premium-discount/crates/premium-discount-nav" }
+premium-discount-schema      = { path = "../premium-discount/crates/premium-discount-schema" }
+premium-discount-filter      = { path = "../premium-discount/crates/premium-discount-filter" }
+premium-discount-mcp-protocol = { path = "../premium-discount/crates/premium-discount-mcp-protocol" }
+premium-discount-mcp         = { path = "../premium-discount/crates/premium-discount-mcp" }
+premium-discount-sds        = { path = "../premium-discount/crates/premium-discount-sds" }
+premium-discount-manifest    = { path = "../premium-discount/crates/premium-discount-manifest" }
+premium-discount-nlp         = { path = "../premium-discount/crates/premium-discount-nlp" }
+premium-discount-nms         = { path = "../premium-discount/crates/premium-discount-nms" }
+premium-discount-window     = { path = "../premium-discount/crates/premium-discount-window" }
+premium-discount-relay       = { path = "../premium-discount/crates/premium-discount-relay" }
+premium-discount-quant       = { path = "../premium-discount/crates/premium-discount-quant" }
+premium-discount-distill     = { path = "../premium-discount/crates/premium-discount-distill" }
+
 [profile.dev.package.candle-core]
 opt-level = 3
 [profile.dev.package.candle-nn]

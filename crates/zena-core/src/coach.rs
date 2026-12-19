@@ -766,8 +766,25 @@ impl ReflexCompiler {
 
     pub fn lookup(&self, cc: &str, screen_key: &str, anchor: Option<&str>) -> Option<&ReflexTemplate> {
         self.templates
-            .get(&(cc.to_string(), screen_key.to_string(), anchor.map(str::to_string)))
+            .get(&(cc.to_string(), screen_key.to_string(), anchor.map(|s| s.to_string())))
             .filter(|t| t.distilled)
+    }
+
+    /// Installs a team-signed reflex. Personal `record_lv3_success` never calls
+    /// this path, so a local two-accept template cannot become a team reflex.
+    pub fn install_team_template(&mut self, template: ReflexTemplate) {
+        let key = (
+            template.cc.clone(),
+            template.screen_key.clone(),
+            template.anchor.clone(),
+        );
+        self.templates.insert(
+            key,
+            ReflexTemplate {
+                distilled: true,
+                ..template
+            },
+        );
     }
 }
 
