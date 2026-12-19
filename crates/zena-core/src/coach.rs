@@ -786,6 +786,38 @@ impl ReflexCompiler {
             },
         );
     }
+
+    /// 팀 반사의 유일한 승격 관문: 독립 3세션·ESS·K-OPSD·PII/정답 스크럽을 통과해야 설치한다.
+    pub fn try_promote_team_template(
+        &mut self,
+        candidate: &premium_discount_schema::ReflexCandidate,
+        ess: f64,
+        k_opsd_verified: bool,
+        template: ReflexTemplate,
+    ) -> bool {
+        if !crate::team_reflex::promotion_gate_ok(candidate, ess, k_opsd_verified, &template.line) {
+            return false;
+        }
+        self.install_team_template(template);
+        true
+    }
+
+    /// 팀 반사 2회 거부 시 캐시에서 즉시 철회한다 (CN3-07).
+    pub fn revoke_team_template_on_rejection(
+        &mut self,
+        tracker: &mut crate::team_reflex::TeamReflexRejectionTracker,
+        lineage_id: &str,
+        cc: &str,
+        screen_key: &str,
+        anchor: Option<&str>,
+    ) -> bool {
+        if tracker.note_rejection(lineage_id) {
+            self.revoke(cc, screen_key, anchor);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// 증류된 0ms Lv2 반사 템플릿을 우선 확인한 뒤 없을 때만 기존 `route_proactive` 로 라우팅한다.
