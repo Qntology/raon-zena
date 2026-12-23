@@ -61,8 +61,8 @@ raon-zena 는 3-Repo(`premium-discount` · `louis-vision` · `logis-center`)의 
 
 | 대상 | 핀 | 용도 |
 |---|---|---|
-| `Qntology/premium-discount` | `39fa4f31d5be69d1a4aac3fa2e8a7b88b1c78d93` | `premium-discount-{identity,verdict,nav,schema,filter,mcp-protocol,mcp,sds,manifest,nlp,nms,window,relay,quant,distill}` |
-| `Qntology/louis-vision` | `8f4cf10ff11f7546b24ef541bd49cd26b1b952f7` | `lv-screen`(화면 센서 · SigLIP2), `lv-sds`, `lv-avatar`, `lv-core`, `lv-router`, `lv-spatial`, `lv-planar`(screen), `lv-agent` |
+| `Qntology/premium-discount` | `71250282c853d83be5e2652fe231bb2fbbe95c46` | `premium-discount-{identity,verdict,nav,schema,filter,mcp-protocol,mcp,sds,manifest,nlp,nms,window,relay,quant,distill}` |
+| `Qntology/louis-vision` | `799b398bbbc550632060eefd95c405141ad81cf0` | `lv-screen`(화면 센서 · SigLIP2), `lv-sds`, `lv-avatar`, `lv-core`, `lv-router`, `lv-spatial`, `lv-planar`(screen), `lv-agent` |
 | `Qntology/candle-rocm-vulkan` | `15275278fb45b73f38e32f9ea6c300cc45d64295` | `[patch.crates-io]` 로 `candle-core` · `candle-nn` 대체(CUDA / ROCm / Vulkan / Metal, fused attention) |
 
 - 이 핀들은 최신 `main`(2026-12-10 확인: premium-discount `c5564f4`, louis-vision `7501368`)보다 뒤처져 있습니다. 핀을 올릴 때는 `Cargo.toml` 의 모든 `rev` 와 `Cargo.lock` 을 함께 갱신하세요.
