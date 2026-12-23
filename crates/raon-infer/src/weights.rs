@@ -143,13 +143,7 @@ impl Linear {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_qmatmul(
-        inner: QMatMul,
-        exact: bool,
-        name: &str,
-        out_features: usize,
-        in_features: usize,
-    ) -> Self {
+    pub(crate) fn from_qmatmul(inner: QMatMul, exact: bool, name: &str, out_features: usize, in_features: usize) -> Self {
         Self {
             inner,
             exact,

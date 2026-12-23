@@ -486,7 +486,12 @@ fn fold_scan(c: char) -> Option<char> {
     match c {
         // Same classes as premium-discount-nav privacy.rs:528-534 at 9c53374 (private there), minus the line and
         // paragraph separators, which must end a digit run rather than join two lines' numbers.
-        '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}' => None,
+        '\u{200B}'..='\u{200F}'
+        | '\u{2060}'
+        | '\u{FEFF}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{E0000}'..='\u{E007F}' => None,
         '\u{2028}' | '\u{2029}' => Some('\n'),
         c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => Some('\n'),
         '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
@@ -936,7 +941,13 @@ mod tests {
     /// The full-width form of every printable ASCII character.
     fn fw(s: &str) -> String {
         s.chars()
-            .map(|c| if ('!'..='~').contains(&c) { char::from_u32(c as u32 + 0xFEE0).unwrap() } else { c })
+            .map(|c| {
+                if ('!'..='~').contains(&c) {
+                    char::from_u32(c as u32 + 0xFEE0).unwrap()
+                } else {
+                    c
+                }
+            })
             .collect()
     }
 

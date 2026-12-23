@@ -115,12 +115,7 @@ pub fn check_safe_learn_gates(
         return Err(SafeLearnReject::ScrubRejected);
     }
     // Gate 3: Confidence / Margin / Outcome
-    if !score.is_finite()
-        || !margin.is_finite()
-        || score < SAFE_LEARN_MIN_SCORE
-        || margin < SAFE_LEARN_MIN_MARGIN
-        || outcome_sign < 0
-    {
+    if !score.is_finite() || !margin.is_finite() || score < SAFE_LEARN_MIN_SCORE || margin < SAFE_LEARN_MIN_MARGIN || outcome_sign < 0 {
         return Err(SafeLearnReject::LowConfidenceOrBadOutcome);
     }
     Ok(clean)

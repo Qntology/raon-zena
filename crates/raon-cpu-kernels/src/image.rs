@@ -7,13 +7,7 @@
 use rayon::prelude::*;
 
 #[inline(always)]
-fn norm_row_scalar(
-    src: &[u8],
-    dst: &mut [f32],
-    pixels: usize,
-    scale: [f32; 3],
-    bias: [f32; 3],
-) {
+fn norm_row_scalar(src: &[u8], dst: &mut [f32], pixels: usize, scale: [f32; 3], bias: [f32; 3]) {
     let (sr, sg, sb) = (scale[0], scale[1], scale[2]);
     let (br, bg, bb) = (bias[0], bias[1], bias[2]);
     for i in 0..pixels {
@@ -27,13 +21,7 @@ fn norm_row_scalar(
 /// Processes 8 interleaved RGB pixels (24 bytes -> 24 floats) at a time with AVX2 FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn norm_row_avx2(
-    src: *const u8,
-    dst: *mut f32,
-    pixels: usize,
-    scale: [f32; 3],
-    bias: [f32; 3],
-) {
+unsafe fn norm_row_avx2(src: *const u8, dst: *mut f32, pixels: usize, scale: [f32; 3], bias: [f32; 3]) {
     use std::arch::x86_64::*;
     // 24 floats = 3 x 8-lane ymm vectors with repeating (R, G, B) pattern:
     // vec0: [R, G, B, R, G, B, R, G]
@@ -74,11 +62,7 @@ unsafe fn norm_row_avx2(
 fn norm_row(src: &[u8], dst: &mut [f32], pixels: usize, scale: [f32; 3], bias: [f32; 3]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if !crate::is_force_scalar()
-            && pixels >= 8
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if !crate::is_force_scalar() && pixels >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             unsafe {
                 norm_row_avx2(src.as_ptr(), dst.as_mut_ptr(), pixels, scale, bias);
             }
@@ -117,11 +101,7 @@ pub fn patchify_norm_hwc_u8_f32(
     let patch_dim = patch_size * patch_size * 3;
     assert_eq!(out.len(), gh * gw * patch_dim);
 
-    let mut scale = [
-        1.0 / (255.0 * std[0]),
-        1.0 / (255.0 * std[1]),
-        1.0 / (255.0 * std[2]),
-    ];
+    let mut scale = [1.0 / (255.0 * std[0]), 1.0 / (255.0 * std[1]), 1.0 / (255.0 * std[2])];
     let bias = [-mean[0] / std[0], -mean[1] / std[1], -mean[2] / std[2]];
     for c in 0..3 {
         let hi = (1.0 - mean[c]) / std[c];
@@ -152,13 +132,9 @@ pub fn patchify_norm_hwc_u8_f32(
             }
         };
         if gh * gw >= 32 {
-            out.par_chunks_mut(gw * patch_dim)
-                .enumerate()
-                .for_each(process_pr);
+            out.par_chunks_mut(gw * patch_dim).enumerate().for_each(process_pr);
         } else {
-            out.chunks_mut(gw * patch_dim)
-                .enumerate()
-                .for_each(process_pr);
+            out.chunks_mut(gw * patch_dim).enumerate().for_each(process_pr);
         }
     } else {
         let hm = gh / merge_size;
@@ -193,13 +169,9 @@ pub fn patchify_norm_hwc_u8_f32(
             }
         };
         if hm * wm >= 16 {
-            out.par_chunks_mut(wm * group_floats)
-                .enumerate()
-                .for_each(process_mr);
+            out.par_chunks_mut(wm * group_floats).enumerate().for_each(process_mr);
         } else {
-            out.chunks_mut(wm * group_floats)
-                .enumerate()
-                .for_each(process_mr);
+            out.chunks_mut(wm * group_floats).enumerate().for_each(process_mr);
         }
     }
 }
@@ -228,11 +200,7 @@ mod tests {
                         let src_i = ((pr * p + py) * w + (pc * p + px)) * 3;
                         for c in 0..3 {
                             let want = (rgb[src_i + c] as f32 / 255.0) * 2.0 - 1.0;
-                            assert!(
-                                (out[idx] - want).abs() < 1e-6,
-                                "mismatch at {idx}: {} vs {want}",
-                                out[idx]
-                            );
+                            assert!((out[idx] - want).abs() < 1e-6, "mismatch at {idx}: {} vs {want}", out[idx]);
                             idx += 1;
                         }
                     }

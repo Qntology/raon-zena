@@ -99,13 +99,7 @@ impl Generator {
     }
 
     /// Like [`Self::generate`], continuing from `st` (e.g. a cloned [`Self::prefix_state`]).
-    pub fn generate_from(
-        &self,
-        st: State,
-        prompt: &[u32],
-        max_new: usize,
-        on_text: impl FnMut(&str),
-    ) -> Result<(String, GenStats)> {
+    pub fn generate_from(&self, st: State, prompt: &[u32], max_new: usize, on_text: impl FnMut(&str)) -> Result<(String, GenStats)> {
         self.generate_from_cancellable(st, prompt, max_new, on_text, || false)
     }
 

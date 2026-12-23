@@ -111,9 +111,7 @@ impl Config {
 
 fn rms(x: &Tensor, w: &Tensor, eps: f64) -> candle_core::Result<Tensor> {
     let xc = x.contiguous()?;
-    if !xc.device().is_cpu()
-        && crate::device::accel_op_ok(xc.device(), crate::device::AccelOp::RmsNorm)
-    {
+    if !xc.device().is_cpu() && crate::device::accel_op_ok(xc.device(), crate::device::AccelOp::RmsNorm) {
         if let Ok(y) = candle_core::decoder_ops::rmsnorm_fused(&xc, w, eps as f32, false) {
             return Ok(y);
         }
@@ -193,12 +191,7 @@ impl Mhc {
             && k.sel_ones.dim(0)? == n * c
             && crate::device::accel_op_ok(flat.device(), crate::device::AccelOp::RmsNorm)
         {
-            match candle_core::decoder_ops::rmsnorm_fused(
-                &flat.contiguous()?,
-                &k.sel_ones,
-                cfg.sel_eps as f32,
-                false,
-            ) {
+            match candle_core::decoder_ops::rmsnorm_fused(&flat.contiguous()?, &k.sel_ones, cfg.sel_eps as f32, false) {
                 Ok(normed) => normed.matmul(&self.sel)?,
                 Err(_) => {
                     let inv = flat.sqr()?.mean_keepdim(1)?.affine(1.0, cfg.sel_eps)?.sqrt()?.recip()?;
@@ -212,10 +205,7 @@ impl Mhc {
         let h_pre = sigmoid(&z.narrow(1, 0, n)?.affine(self.alpha_pre, 0.0)?.broadcast_add(&self.b_pre)?)?;
         let h_post = (sigmoid(&z.narrow(1, n, n)?.affine(self.alpha_post, 0.0)?.broadcast_add(&self.b_post)?)? * cfg.post_factor)?;
         let m = n - 1;
-        let tz = z
-            .narrow(1, 2 * n, m * m)?
-            .affine(self.alpha_z, 0.0)?
-            .broadcast_add(&self.b_z)?;
+        let tz = z.narrow(1, 2 * n, m * m)?.affine(self.alpha_z, 0.0)?.broadcast_add(&self.b_z)?;
         // e = Q · tz · Qᵀ -> compute tz · Qᵀ first as 2D matmul (zero broadcast of Qᵀ),
         // and for single-token decode (t == 1) avoid broadcasting Q as well.
         let tz_qt = tz.reshape((t * m, m))?.matmul(&k.q_t)?;
@@ -274,20 +264,12 @@ pub struct RdaState {
 
 enum RdaQkvg {
     Fused(Linear),
-    Separate {
-        q: Linear,
-        k: Linear,
-        v: Linear,
-        g: Linear,
-    },
+    Separate { q: Linear, k: Linear, v: Linear, g: Linear },
 }
 
 enum RdaBw {
     Fused(Linear),
-    Separate {
-        b: Linear,
-        w: Linear,
-    },
+    Separate { b: Linear, w: Linear },
 }
 
 struct Rda {
@@ -398,10 +380,7 @@ impl Rda {
                     all.narrow(1, 3 * proj, proj)?.contiguous()?,
                 )
             }
-            RdaQkvg::Separate { q, k, v, g } => (
-                Tensor::cat(&[q.forward(x)?, k.forward(x)?, v.forward(x)?], 1)?,
-                g.forward(x)?,
-            ),
+            RdaQkvg::Separate { q, k, v, g } => (Tensor::cat(&[q.forward(x)?, k.forward(x)?, v.forward(x)?], 1)?, g.forward(x)?),
         };
         let (beta_raw, delta) = match &self.bw {
             RdaBw::Fused(lin) => {
@@ -506,8 +485,8 @@ impl Rda {
 /// rocBLAS / Vulkan / CPU without maintaining a duplicate `k_t` buffer).
 #[derive(Clone)]
 pub struct KvState {
-    pub k: Option<Tensor>,   // [H, cap, dq]
-    pub v: Option<Tensor>,   // [H, cap, dv]
+    pub k: Option<Tensor>, // [H, cap, dq]
+    pub v: Option<Tensor>, // [H, cap, dv]
     pub len: usize,
     cap: usize,
     planned_cap: usize,
@@ -542,19 +521,11 @@ impl KvState {
 
     /// Appends `new_k [H, T, dq]` and `new_v [H, T, dv]`, returning zero-copy valid views
     /// `(k [H, L, dq], v [H, L, dv], k_t Option<[H, dq, L]>)`.
-    fn append(
-        &mut self,
-        new_k: &Tensor,
-        new_v: &Tensor,
-        store_kt: bool,
-    ) -> candle_core::Result<(Tensor, Tensor, Option<Tensor>)> {
+    fn append(&mut self, new_k: &Tensor, new_v: &Tensor, store_kt: bool) -> candle_core::Result<(Tensor, Tensor, Option<Tensor>)> {
         let (h, t, dq) = new_k.dims3()?;
         let dv = new_v.dim(2)?;
         let needed = self.len + t;
-        let can_reuse = self.k.is_some()
-            && self.v.is_some()
-            && Arc::strong_count(&self.share) == 1
-            && needed <= self.cap;
+        let can_reuse = self.k.is_some() && self.v.is_some() && Arc::strong_count(&self.share) == 1 && needed <= self.cap;
 
         if can_reuse {
             let k_buf = self.k.as_ref().unwrap();
@@ -589,11 +560,7 @@ impl KvState {
         let v_view = self.v.as_ref().unwrap().narrow(1, 0, self.len)?;
         // `k_view.transpose(1, 2)` has shape [H, dq, L] with stride [cap*dq, 1, dq] — zero-copy
         // CUBLAS_OP_T / rocblas_operation_transpose without a duplicate `[H, dq, cap]` buffer.
-        let kt_view = if store_kt {
-            Some(k_view.transpose(1, 2)?)
-        } else {
-            None
-        };
+        let kt_view = if store_kt { Some(k_view.transpose(1, 2)?) } else { None };
         Ok((k_view, v_view, kt_view))
     }
 }
@@ -675,20 +642,7 @@ impl Mla {
             let kv_vec = key.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
             let vv = val.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
             let mut out = vec![0.0f32; t * h * dv];
-            raon_cpu_kernels::stream_attention_mla_hsd_f32(
-                &qv,
-                &kv_vec,
-                &vv,
-                h,
-                t,
-                l,
-                dq,
-                dv,
-                scale as f32,
-                t > 1,
-                l - t,
-                &mut out,
-            );
+            raon_cpu_kernels::stream_attention_mla_hsd_f32(&qv, &kv_vec, &vv, h, t, l, dq, dv, scale as f32, t > 1, l - t, &mut out);
             Tensor::from_vec(out, (t, h * dv), x.device())?
         } else {
             let kt = match key_t {
@@ -751,16 +705,11 @@ impl Mlp {
         let (g, u) = match &self.inp {
             MlpIn::Fused { gate_up, inter } => {
                 let gu = gate_up.forward(x)?;
-                (
-                    gu.narrow(1, 0, *inter)?.contiguous()?,
-                    gu.narrow(1, *inter, *inter)?.contiguous()?,
-                )
+                (gu.narrow(1, 0, *inter)?.contiguous()?, gu.narrow(1, *inter, *inter)?.contiguous()?)
             }
             MlpIn::Separate { gate, up } => (gate.forward(x)?, up.forward(x)?),
         };
-        let a = if !x.device().is_cpu()
-            && crate::device::accel_op_ok(x.device(), crate::device::AccelOp::DecoderOps)
-        {
+        let a = if !x.device().is_cpu() && crate::device::accel_op_ok(x.device(), crate::device::AccelOp::DecoderOps) {
             candle_core::decoder_ops::silu_mul(&g, &u).or_else(|_| g.silu()?.mul(&u))?
         } else {
             g.silu()?.mul(&u)?
@@ -1076,7 +1025,14 @@ mod tests {
 
         let mut prefix = KvState::default();
         prefix.append(&k0, &v0, true)?;
-        let prefix_snap = prefix.k.as_ref().unwrap().narrow(1, 0, prefix.len)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let prefix_snap = prefix
+            .k
+            .as_ref()
+            .unwrap()
+            .narrow(1, 0, prefix.len)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
 
         // Cloned prefix must be isolated via Copy-on-Write (`Arc::strong_count == 1`).
         let mut req1 = prefix.clone();
@@ -1085,7 +1041,14 @@ mod tests {
         let (k_b1_2, v_b1_2, kt_b1_2) = req1.append(&k2, &v2, true)?;
         assert_eq!(req1.len, 7);
 
-        let prefix_after = prefix.k.as_ref().unwrap().narrow(1, 0, prefix.len)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let prefix_after = prefix
+            .k
+            .as_ref()
+            .unwrap()
+            .narrow(1, 0, prefix.len)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         assert_eq!(prefix_snap, prefix_after, "CoW violated: shared prefix was mutated!");
 
         // Incremental k_t view matmul must match naive Tensor::cat + transpose + matmul.

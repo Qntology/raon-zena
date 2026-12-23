@@ -518,11 +518,7 @@ impl CoachingFatigueController {
 
     /// Phase 7 Part 2 (`AC-04`): 스크린리더 활성 시 수락 창(15s → 35s)을 동적으로 조정한다.
     pub fn set_screen_reader_mode(&mut self, active: bool) {
-        self.accept_window_ms = if active {
-            SCREEN_READER_ACCEPT_WINDOW_MS
-        } else {
-            ACCEPT_WINDOW_MS
-        };
+        self.accept_window_ms = if active { SCREEN_READER_ACCEPT_WINDOW_MS } else { ACCEPT_WINDOW_MS };
     }
 
     pub fn state(&self) -> FatigueState {
@@ -732,14 +728,7 @@ impl ReflexCompiler {
         Self::default()
     }
 
-    pub fn record_lv3_success(
-        &mut self,
-        cc: &str,
-        screen_key: &str,
-        anchor: Option<&str>,
-        line: &str,
-        point_at: Option<u8>,
-    ) -> bool {
+    pub fn record_lv3_success(&mut self, cc: &str, screen_key: &str, anchor: Option<&str>, line: &str, point_at: Option<u8>) -> bool {
         let key = (cc.to_string(), screen_key.to_string(), anchor.map(str::to_string));
         let entry = self.templates.entry(key).or_insert_with(|| ReflexTemplate {
             cc: cc.to_string(),
@@ -773,11 +762,7 @@ impl ReflexCompiler {
     /// Installs a team-signed reflex. Personal `record_lv3_success` never calls
     /// this path, so a local two-accept template cannot become a team reflex.
     pub fn install_team_template(&mut self, template: ReflexTemplate) {
-        let key = (
-            template.cc.clone(),
-            template.screen_key.clone(),
-            template.anchor.clone(),
-        );
+        let key = (template.cc.clone(), template.screen_key.clone(), template.anchor.clone());
         self.templates.insert(
             key,
             ReflexTemplate {
@@ -1323,7 +1308,10 @@ mod tests {
                 "boss-gate",
                 false,
                 1,
-                &InterruptSignals { just_defeated: true, ..sig(15_000) }
+                &InterruptSignals {
+                    just_defeated: true,
+                    ..sig(15_000)
+                }
             ),
             None
         );

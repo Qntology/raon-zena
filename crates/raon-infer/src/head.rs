@@ -119,9 +119,7 @@ fn gpu_argmax_linear_batch(lin: &Linear, h_row: &Tensor, need_val: bool) -> Resu
     let m = h_row.dim(0)?;
     if accel_op_ok(dev, AccelOp::LmHeadArgmax) {
         let out = match lin.inner() {
-            QMatMul::Tensor(weight) => {
-                candle_core::lm_head::fused_linear_argmax_cs(h_row, weight, None, None, None)
-            }
+            QMatMul::Tensor(weight) => candle_core::lm_head::fused_linear_argmax_cs(h_row, weight, None, None, None),
             QMatMul::QTensor(qweight)
                 if (crate::device::is_rocm(dev) || dev.is_cuda())
                     && matches!(
@@ -130,11 +128,10 @@ fn gpu_argmax_linear_batch(lin: &Linear, h_row: &Tensor, need_val: bool) -> Resu
                     )
                     && h_row.dim(1).unwrap_or(0).is_multiple_of(qweight.dtype().block_size()) =>
             {
-                candle_core::lm_head::fused_quant_argmax_cs(h_row, qweight, None, None, None)
-                    .or_else(|_| {
-                        let logits = lin.forward(h_row)?;
-                        candle_core::lm_head::logits_argmax_cs(&logits, None, None, None)
-                    })
+                candle_core::lm_head::fused_quant_argmax_cs(h_row, qweight, None, None, None).or_else(|_| {
+                    let logits = lin.forward(h_row)?;
+                    candle_core::lm_head::logits_argmax_cs(&logits, None, None, None)
+                })
             }
             _ => {
                 let logits = lin.forward(h_row)?;
@@ -151,11 +148,7 @@ fn gpu_argmax_linear_batch(lin: &Linear, h_row: &Tensor, need_val: bool) -> Resu
             } else {
                 vec![0.0; ids.len()]
             };
-            return Ok(ids
-                .into_iter()
-                .zip(vals)
-                .map(|(id, v)| (id as usize, v))
-                .collect());
+            return Ok(ids.into_iter().zip(vals).map(|(id, v)| (id as usize, v)).collect());
         }
     }
     let logits = lin.forward(h_row)?.to_device(&candle_core::Device::Cpu)?;
@@ -325,13 +318,7 @@ mod tests {
         let w_dev = w.to_device(&dev)?;
         let h_batch = Tensor::from_vec(det(12 * cols, 93), (12, cols), &Device::Cpu)?;
         let h_batch_dev = h_batch.to_device(&dev)?;
-        for dt in [
-            GgmlDType::Q8_0,
-            GgmlDType::Q4_0,
-            GgmlDType::Q4K,
-            GgmlDType::Q5K,
-            GgmlDType::Q6K,
-        ] {
+        for dt in [GgmlDType::Q8_0, GgmlDType::Q4_0, GgmlDType::Q4K, GgmlDType::Q5K, GgmlDType::Q6K] {
             let exact = crate::device::exact_matmul_native(&dev);
             let qt_cpu = QTensor::quantize(&w, dt)?;
             let q_ref_flat = if exact || dev.is_vulkan() {
@@ -342,13 +329,7 @@ mod tests {
             .flatten_all()?
             .to_vec1::<f32>()?;
             let qt = QTensor::quantize(&w_dev, dt)?;
-            let lin_q = Linear::from_qmatmul(
-                QMatMul::from_qtensor(qt)?,
-                exact,
-                "test.quant",
-                rows,
-                cols,
-            );
+            let lin_q = Linear::from_qmatmul(QMatMul::from_qtensor(qt)?, exact, "test.quant", rows, cols);
             let got = gpu_argmax_linear_batch(&lin_q, &h_batch_dev, true)?;
             assert_eq!(got.len(), 12);
             for (r, &(q_id, q_val)) in got.iter().enumerate() {

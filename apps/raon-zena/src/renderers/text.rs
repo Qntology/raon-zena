@@ -139,11 +139,7 @@ impl BoxStyle {
             } else {
                 [0.12, 0.10, 0.20, 0.92]
             },
-            border: if commit_guarded {
-                [0.98, 0.78, 0.24, 1.0]
-            } else {
-                border
-            },
+            border: if commit_guarded { [0.98, 0.78, 0.24, 1.0] } else { border },
             text: [1.0, 1.0, 1.0, 1.0],
             accent: border,
             radius: 8.0 * scale,

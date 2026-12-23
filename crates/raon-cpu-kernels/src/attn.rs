@@ -120,15 +120,7 @@ fn score_panel_scalar(q: &[f32], kt_panel: &[f32], d: usize, valid: usize, scale
 /// - Tier 3: `< 8` scalar tail safety net
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn accumulate_avx2(
-    acc: *mut f32,
-    corr: f32,
-    weights: *const f32,
-    v_panel: *const f32,
-    v_stride: usize,
-    valid: usize,
-    d: usize,
-) {
+unsafe fn accumulate_avx2(acc: *mut f32, corr: f32, weights: *const f32, v_panel: *const f32, v_stride: usize, valid: usize, d: usize) {
     use std::arch::x86_64::*;
     let cv = _mm256_set1_ps(corr);
     let mut e = 0usize;
@@ -195,15 +187,7 @@ unsafe fn accumulate_avx2(
 }
 
 #[inline]
-fn accumulate_scalar(
-    acc: &mut [f32],
-    corr: f32,
-    weights: &[f32],
-    v_panel: &[f32],
-    v_stride: usize,
-    valid: usize,
-    d: usize,
-) {
+fn accumulate_scalar(acc: &mut [f32], corr: f32, weights: &[f32], v_panel: &[f32], v_stride: usize, valid: usize, d: usize) {
     for v in &mut acc[..d] {
         *v *= corr;
     }
@@ -220,10 +204,7 @@ fn accumulate_scalar(
 fn use_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        if !crate::is_force_scalar()
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if !crate::is_force_scalar() && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return true;
         }
     }
@@ -272,11 +253,7 @@ pub fn stream_attention_f32_masked(
     // accumulation avoids O(seq_kv * hkv * d) K-transpose and V-repack allocations per token.
     if seq_q == 1 {
         let out_ptr = SendPtr(out.as_mut_ptr());
-        let max_k = if cfg.causal {
-            (cfg.past_offset + 1).min(seq_kv)
-        } else {
-            seq_kv
-        };
+        let max_k = if cfg.causal { (cfg.past_offset + 1).min(seq_kv) } else { seq_kv };
         let active_panels = max_k.div_ceil(KP);
         let run_head = |head: usize| {
             let out_ptr = &out_ptr;
@@ -409,11 +386,7 @@ pub fn stream_attention_f32_masked(
             if sc.acc.len() < d {
                 sc.acc.resize(d, 0.0);
             }
-            let TlsScratch {
-                scores,
-                weights,
-                acc,
-            } = &mut *sc;
+            let TlsScratch { scores, weights, acc } = &mut *sc;
 
             for qi in q0..q1 {
                 let q_row = &q[qi * q_stride + head * d..qi * q_stride + (head + 1) * d];
@@ -461,11 +434,7 @@ pub fn stream_attention_f32_masked(
                     }
 
                     let m_new = m_curr.max(p_max);
-                    let corr = if m_curr.is_finite() {
-                        (m_curr - m_new).exp()
-                    } else {
-                        0.0
-                    };
+                    let corr = if m_curr.is_finite() { (m_curr - m_new).exp() } else { 0.0 };
 
                     let mut p_sum = 0.0f32;
                     for j in 0..valid {
@@ -478,15 +447,7 @@ pub fn stream_attention_f32_masked(
                     if avx2 {
                         #[cfg(target_arch = "x86_64")]
                         unsafe {
-                            accumulate_avx2(
-                                acc.as_mut_ptr(),
-                                corr,
-                                weights.as_ptr(),
-                                v_p.as_ptr(),
-                                d,
-                                valid,
-                                d,
-                            );
+                            accumulate_avx2(acc.as_mut_ptr(), corr, weights.as_ptr(), v_p.as_ptr(), d, valid, d);
                         }
                     } else {
                         accumulate_scalar(acc, corr, weights, v_p, d, valid, d);
@@ -497,9 +458,7 @@ pub fn stream_attention_f32_masked(
                 }
 
                 let inv_l = if l_curr > 0.0 { 1.0 / l_curr } else { 0.0 };
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(out_ptr.0.add(qi * q_stride + head * d), d)
-                };
+                let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(qi * q_stride + head * d), d) };
                 for e in 0..d {
                     dst[e] = acc[e] * inv_l;
                 }
@@ -515,15 +474,7 @@ pub fn stream_attention_f32_masked(
 }
 
 /// 64-Key panel streaming attention without additive key mask (bidirectional ViT & causal GQA LLM).
-pub fn stream_attention_f32(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    seq_q: usize,
-    seq_kv: usize,
-    cfg: &CpuStreamAttnCfg,
-    out: &mut [f32],
-) {
+pub fn stream_attention_f32(q: &[f32], k: &[f32], v: &[f32], seq_q: usize, seq_kv: usize, cfg: &CpuStreamAttnCfg, out: &mut [f32]) {
     stream_attention_f32_masked(q, k, v, seq_q, seq_kv, cfg, None, out);
 }
 
@@ -570,11 +521,7 @@ pub fn stream_attention_mla_hsd_f32(
         // Single-query MLA decode (seq_q == 1): compute q·k directly on k_h with SIMD dot,
         // eliminating per-head `kt` allocation and full KV-cache transpose on every decode token.
         if seq_q == 1 {
-            let max_k = if causal {
-                (past_offset + 1).min(seq_kv)
-            } else {
-                seq_kv
-            };
+            let max_k = if causal { (past_offset + 1).min(seq_kv) } else { seq_kv };
             let active_panels = max_k.div_ceil(KP);
             SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
@@ -661,11 +608,7 @@ pub fn stream_attention_mla_hsd_f32(
 
             for qi in 0..seq_q {
                 let q_row = &q_h[qi * dq..(qi + 1) * dq];
-                let max_k = if causal {
-                    (past_offset + qi + 1).min(seq_kv)
-                } else {
-                    seq_kv
-                };
+                let max_k = if causal { (past_offset + qi + 1).min(seq_kv) } else { seq_kv };
                 acc[..dv].fill(0.0);
                 let mut m_curr = f32::NEG_INFINITY;
                 let mut l_curr = 0.0f32;
@@ -689,11 +632,7 @@ pub fn stream_attention_mla_hsd_f32(
                         }
                     }
                     let m_new = m_curr.max(p_max);
-                    let corr = if m_curr.is_finite() {
-                        (m_curr - m_new).exp()
-                    } else {
-                        0.0
-                    };
+                    let corr = if m_curr.is_finite() { (m_curr - m_new).exp() } else { 0.0 };
                     let mut p_sum = 0.0f32;
                     for j in 0..valid {
                         let w = (scores[j] - m_new).exp();
@@ -713,9 +652,7 @@ pub fn stream_attention_mla_hsd_f32(
                     m_curr = m_new;
                 }
                 let inv_l = if l_curr > 0.0 { 1.0 / l_curr } else { 0.0 };
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(out_ptr.0.add(qi * out_stride + head * dv), dv)
-                };
+                let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(qi * out_stride + head * dv), dv) };
                 for e in 0..dv {
                     dst[e] = acc[e] * inv_l;
                 }
@@ -771,8 +708,7 @@ mod tests {
                 for ki in 0..max_k {
                     let mut dot = 0.0f64;
                     for e in 0..d {
-                        dot += (q[(qi * hq + h) * d + e] as f64)
-                            * (k[(ki * hkv + kvh) * d + e] as f64);
+                        dot += (q[(qi * hq + h) * d + e] as f64) * (k[(ki * hkv + kvh) * d + e] as f64);
                     }
                     let mut s = (dot * cfg.scale as f64) as f32;
                     if let Some(m) = key_mask {
@@ -819,18 +755,10 @@ mod tests {
 
         reset_attn_scalar_tail_hits();
         stream_attention_f32(&q, &k, &v, seq, seq, &cfg, &mut out);
-        assert_eq!(
-            attn_scalar_tail_hits(),
-            0,
-            "head_dim=72 (64+8) MUST NOT hit scalar tail fallback!"
-        );
+        assert_eq!(attn_scalar_tail_hits(), 0, "head_dim=72 (64+8) MUST NOT hit scalar tail fallback!");
 
         let want = reference_attn(&q, &k, &v, seq, seq, &cfg, None);
-        let max_err = out
-            .iter()
-            .zip(want.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let max_err = out.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-5, "head_dim=72 max_err {max_err}");
     }
 
@@ -851,11 +779,7 @@ mod tests {
         let mut out = vec![0.0f32; q.len()];
         stream_attention_f32(&q, &k, &v, 5, 75, &cfg, &mut out);
         let want = reference_attn(&q, &k, &v, 5, 75, &cfg, None);
-        let max_err = out
-            .iter()
-            .zip(want.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let max_err = out.iter().zip(want.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-5, "gqa causal max_err {max_err}");
 
         // Masked bidirectional text attention (SigLIP2 text: seq=64, 16 heads x 72)
@@ -874,11 +798,7 @@ mod tests {
         let mut out2 = vec![0.0f32; q2.len()];
         stream_attention_f32_masked(&q2, &k2, &v2, 64, 64, &tcfg, Some(&mask), &mut out2);
         let want2 = reference_attn(&q2, &k2, &v2, 64, 64, &tcfg, Some(&mask));
-        let max_err2 = out2
-            .iter()
-            .zip(want2.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let max_err2 = out2.iter().zip(want2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err2 < 1e-5, "masked text attn max_err {max_err2}");
     }
 

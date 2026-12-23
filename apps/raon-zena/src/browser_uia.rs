@@ -18,16 +18,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
 use nlp_nms_router::embed::{SharedEmbedder, TextEmbedder};
-use premium_discount_nav::{
-    inside_modal, page_hash, url_template, FrameContext, Numbered, Rect, Region, Role, Source, StickyNumberer,
-};
+use premium_discount_nav::{inside_modal, page_hash, url_template, FrameContext, Numbered, Rect, Region, Role, Source, StickyNumberer};
 use premium_discount_schema::envelope;
-use zena_verdict::Tier;
-use zena_core::brief::{
-    is_commit_label, is_unavailable_label, prompt_label, SlotDispatch, WebChoice, WebCoachBrief,
-};
+use zena_core::brief::{is_commit_label, is_unavailable_label, prompt_label, SlotDispatch, WebChoice, WebCoachBrief};
 use zena_core::reference::normalize_cc;
 use zena_sds::matrix::{double_center_guarded, exclusive_assign_adaptive, TieKind, ABSENT};
+use zena_verdict::Tier;
 
 /// Logical vector space identifier for multilingual UI label matching (`WA-09` & Phase 5 Part 3 Canonical Space).
 #[allow(dead_code)]
@@ -295,12 +291,10 @@ pub fn normalize_browser_url(raw_url: &str) -> Option<NormalizedBrowserUrl> {
     };
     let tmpl = url_template(&no_query)?;
     let ph = page_hash(&no_query)?;
-    let cc = envelope::normalize_cc(&no_query)
-        .map(|c| c.cc)
-        .unwrap_or_else(|_| {
-            let host = tmpl.split(|c| c == '/' || c == '#').next().unwrap_or("");
-            normalize_cc(host)
-        });
+    let cc = envelope::normalize_cc(&no_query).map(|c| c.cc).unwrap_or_else(|_| {
+        let host = tmpl.split(|c| c == '/' || c == '#').next().unwrap_or("");
+        normalize_cc(host)
+    });
     if cc.is_empty() {
         return None;
     }
@@ -420,11 +414,7 @@ impl BrowserTabSnapshot {
 pub fn clip_sticky_occluders(regions: &[UiaInteractiveRegion]) -> Vec<UiaInteractiveRegion> {
     let occluders: Vec<Rect> = regions
         .iter()
-        .filter(|r| {
-            r.is_sticky_chrome
-                && r.rect.w > 0.70
-                && (r.rect.y < 0.18 || r.rect.y + r.rect.h > 0.85)
-        })
+        .filter(|r| r.is_sticky_chrome && r.rect.w > 0.70 && (r.rect.y < 0.18 || r.rect.y + r.rect.h > 0.85))
         .map(|r| r.rect)
         .collect();
     if occluders.is_empty() {
@@ -503,11 +493,7 @@ pub fn project_web_tiers_onto_uia(
             }
             let cos = label_similarity(&row.label, &reg.label).clamp(0.0, 1.0);
             let role_eq = if row.role == reg.role { 1.0 } else { 0.0 };
-            let reg_ord = if n_reg <= 1 {
-                0.0
-            } else {
-                j as f32 / (n_reg - 1) as f32
-            };
+            let reg_ord = if n_reg <= 1 { 0.0 } else { j as f32 / (n_reg - 1) as f32 };
             let ord_sim = (1.0 - (row.ordinal_norm - reg_ord).abs()).clamp(0.0, 1.0);
             let score = 0.65 * cos + 0.20 * role_eq + 0.15 * ord_sim;
             if score >= LABEL_MATCH_MIN {
@@ -518,12 +504,7 @@ pub fn project_web_tiers_onto_uia(
 
     // Guarded double-centering + adaptive noise-margin assignment (E72 / A3).
     let centered = double_center_guarded(&raw);
-    let (assignment, diags) = exclusive_assign_adaptive(
-        &centered,
-        -0.5,
-        MIN_LABEL_MATCH_MARGIN,
-        |_, _, kind| kind == TieKind::Decisive,
-    );
+    let (assignment, diags) = exclusive_assign_adaptive(&centered, -0.5, MIN_LABEL_MATCH_MARGIN, |_, _, kind| kind == TieKind::Decisive);
 
     let mut record_tie = |row_idx: usize, reg_idx: usize| {
         if !out.deferred_ties.contains(&(row_idx, reg_idx)) {
@@ -643,9 +624,7 @@ pub fn precompute_label_similarity(
     }
     move |a: &str, b: &str| -> f32 {
         match (vecs.get(a), vecs.get(b)) {
-            (Some(va), Some(vb)) if !va.is_empty() && va.len() == vb.len() => {
-                raon_cpu_kernels::dot_f32_simd(va, vb).clamp(0.0, 1.0)
-            }
+            (Some(va), Some(vb)) if !va.is_empty() && va.len() == vb.len() => raon_cpu_kernels::dot_f32_simd(va, vb).clamp(0.0, 1.0),
             _ => 0.0,
         }
     }
@@ -712,31 +691,20 @@ pub fn build_web_nav_overlay(
         locked_numbers,
         priority_anchor: priority_anchor.map(str::to_string),
     };
-    let (numbered, sensitive) =
-        numberer.update(regions, &frame_tiers, premium_discount_nav::MERGE_IOU, &cx);
+    let (numbered, sensitive) = numberer.update(regions, &frame_tiers, premium_discount_nav::MERGE_IOU, &cx);
     if sensitive {
         return None;
     }
 
     let mut badges: Vec<NavBadge> = Vec::new();
     let mut choices: Vec<WebChoice> = Vec::new();
-    for Numbered {
-        number,
-        tier,
-        region,
-        ..
-    } in numbered
-    {
+    for Numbered { number, tier, region, .. } in numbered {
         let Some(num) = number else { continue };
-        let unavailable = unavailable_by_anchor
-            .get(&region.anchor)
-            .copied()
-            .unwrap_or(false);
+        let unavailable = unavailable_by_anchor.get(&region.anchor).copied().unwrap_or(false);
         let is_trap = projection.trap_anchors.contains(&region.anchor)
             || tier == Some(Tier::Discount)
             || permanent_tiers.get(&region.anchor) == Some(&Tier::Discount);
-        let perm_verified =
-            !is_trap && permanent_tiers.get(&region.anchor) == Some(&Tier::Premium);
+        let perm_verified = !is_trap && permanent_tiers.get(&region.anchor) == Some(&Tier::Premium);
         let commit_guarded = is_commit_label(&region.name);
         badges.push(NavBadge {
             number: num,
@@ -781,7 +749,9 @@ pub fn build_web_nav_overlay(
 pub enum TabTransition {
     IncognitoBlocked,
     /// Tab switched before Omnibox resolved; buffered until URL arrives.
-    PendingUrlResolution { hwnd: isize },
+    PendingUrlResolution {
+        hwnd: isize,
+    },
     ActiveTab {
         cc: String,
         page_hash: Option<String>,
@@ -812,15 +782,11 @@ impl BrowserSessionTracker {
             return TabTransition::PendingUrlResolution { hwnd: snap.hwnd };
         };
         let refined = self.pending_hwnd.take() == Some(snap.hwnd);
-        let changed = self.active_cc.as_deref() != Some(cc.as_str())
-            || self.active_page_hash != snap.page_hash;
+        let changed = self.active_cc.as_deref() != Some(cc.as_str()) || self.active_page_hash != snap.page_hash;
         self.active_cc = Some(cc.clone());
         self.active_page_hash = snap.page_hash.clone();
         if changed {
-            self.recorded_tabs.push((
-                cc.clone(),
-                snap.page_hash.clone().unwrap_or_default(),
-            ));
+            self.recorded_tabs.push((cc.clone(), snap.page_hash.clone().unwrap_or_default()));
         }
         TabTransition::ActiveTab {
             cc: cc.clone(),
@@ -861,13 +827,7 @@ pub struct AsyncBrowserUiaWorker {
 
 impl AsyncBrowserUiaWorker {
     pub fn spawn(mut scanner: impl BrowserScanner) -> Self {
-        let shared = Arc::new((
-            Mutex::new(PendingReq {
-                latest: None,
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new(PendingReq { latest: None, stop: false }), Condvar::new()));
         let (tx, rx): (Sender<BrowserTabSnapshot>, Receiver<BrowserTabSnapshot>) = mpsc::channel();
         let worker_shared = shared.clone();
         std::thread::Builder::new()
@@ -964,9 +924,7 @@ impl ComStaGuard {
     fn init() -> Self {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self {
-            initialized: hr.is_ok(),
-        }
+        Self { initialized: hr.is_ok() }
     }
 }
 
@@ -997,8 +955,7 @@ impl Win32UiaScanner {
         STA_UIA.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
-                *slot =
-                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+                *slot = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
             }
             slot.clone()
         })
@@ -1012,11 +969,9 @@ impl BrowserScanner for Win32UiaScanner {
         use windows::core::Interface;
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::Accessibility::{
-            IUIAutomationElement9, IUIAutomationValuePattern, TreeScope_Descendants,
-            UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-            UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
-            UIA_ValuePatternId,
+            IUIAutomationElement9, IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
         };
 
         if !is_browser_exe(&req.exe) {
@@ -1123,16 +1078,16 @@ impl BrowserScanner for Win32UiaScanner {
                     let Some((_, role)) = control_roles.iter().find(|(id, _)| *id == ct.0) else {
                         continue;
                     };
-                    let Ok(br) = (unsafe { el.CurrentBoundingRectangle() }) else { continue };
+                    let Ok(br) = (unsafe { el.CurrentBoundingRectangle() }) else {
+                        continue;
+                    };
                     if br.right <= br.left || br.bottom <= br.top {
                         continue;
                     }
                     let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
-                    let auto_id =
-                        unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+                    let auto_id = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
                     let enabled = unsafe { el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true) };
-                    let sensitive =
-                        unsafe { el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) };
+                    let sensitive = unsafe { el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) };
                     raw_controls.push((
                         ct.0,
                         *role,
@@ -1325,7 +1280,11 @@ mod tests {
         }
         let snap = snap.expect("async UIA worker returned amazon.com snapshot");
         assert!(!snap.incognito_guard);
-        assert_eq!(snap.normalized_cc.as_deref(), Some("amazon.com"), "tab cc must be amazon.com, not chrome.exe");
+        assert_eq!(
+            snap.normalized_cc.as_deref(),
+            Some("amazon.com"),
+            "tab cc must be amazon.com, not chrome.exe"
+        );
         assert!(
             !snap.url.as_deref().unwrap_or("").contains("token="),
             "query tokens must be stripped"
@@ -1478,17 +1437,7 @@ mod tests {
             ("uia:card-pay".to_string(), Tier::Premium),
         ]);
         let mut numberer = StickyNumberer::default();
-        let (overlay, brief) = build_web_nav_overlay(
-            &snap,
-            &[],
-            &mut perm,
-            &mut numberer,
-            0,
-            None,
-            |_, _| 0.0,
-            5_000,
-        )
-        .unwrap();
+        let (overlay, brief) = build_web_nav_overlay(&snap, &[], &mut perm, &mut numberer, 0, None, |_, _| 0.0, 5_000).unwrap();
         // Permanent tier of easy-pay must remain Premium (not mutated by temporary stockout)
         assert_eq!(perm.get("uia:easy-pay"), Some(&Tier::Premium));
         // Runner-up "일반 카드 결제" inherits #1
@@ -1545,7 +1494,12 @@ mod tests {
             number: 2,
             anchor: "a".into(),
             label: "쿠폰".into(),
-            rect: Rect { x: 0.1, y: 0.1, w: 0.1, h: 0.1 },
+            rect: Rect {
+                x: 0.1,
+                y: 0.1,
+                w: 0.1,
+                h: 0.1,
+            },
             tier: Some(Tier::Discount),
             commit_guarded: false,
             unavailable: false,

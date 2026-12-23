@@ -606,13 +606,7 @@ impl TopicTracker {
     ///
     /// * `shared_relay_keys` 가 비어 있으면 아무것도 전이하지 않는다 (**CR-02 PLINKO 단절 0.0 완전 보존**).
     /// * 공통 캐노니컬 `RelayKey` 가 1개 이상 존재할 때만 `from_cc` 의 활성 상위 토픽을 `to_cc` 로 감쇠 전이(`0.80`)한다.
-    pub fn bridge_cross_cc(
-        &mut self,
-        from_cc: &str,
-        to_cc: &str,
-        shared_relay_keys: &[String],
-        now_ms: u64,
-    ) -> usize {
+    pub fn bridge_cross_cc(&mut self, from_cc: &str, to_cc: &str, shared_relay_keys: &[String], now_ms: u64) -> usize {
         if shared_relay_keys.is_empty() {
             return 0;
         }
@@ -869,12 +863,7 @@ mod tests {
         assert_eq!(tracker.salience("notepad.exe", "말레니아 빙결 항아리", 2_000), 0.0);
 
         // 2) Linked meta-course Alt-Tab (shared canonical RelayKey): topic bridges cleanly!
-        let bridged = tracker.bridge_cross_cc(
-            "fextralife.com",
-            "eldenring.exe",
-            &["0xrelay-malenia-0001".to_string()],
-            2_500,
-        );
+        let bridged = tracker.bridge_cross_cc("fextralife.com", "eldenring.exe", &["0xrelay-malenia-0001".to_string()], 2_500);
         assert_eq!(bridged, 1);
         assert!(tracker.salience("eldenring.exe", "말레니아 빙결 항아리", 2_500) >= SALIENCE_FLOOR);
 
@@ -892,10 +881,7 @@ mod tests {
         let mut coal = SpeechCoalescer::new();
         assert_eq!(coal.push("그...", 1_000), CoalesceOutcome::Buffering);
         assert_eq!(coal.push("어... 2번", 1_900), CoalesceOutcome::Buffering);
-        assert_eq!(
-            coal.push("눌러줘", 2_800),
-            CoalesceOutcome::Ready("그 2번 눌러줘".to_string())
-        );
+        assert_eq!(coal.push("눌러줘", 2_800), CoalesceOutcome::Ready("그 2번 눌러줘".to_string()));
 
         // CR-06 explicit correction/cancel clears buffered fragments immediately.
         assert_eq!(coal.push("어... 3번", 5_000), CoalesceOutcome::Buffering);

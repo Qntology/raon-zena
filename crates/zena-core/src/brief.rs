@@ -138,9 +138,7 @@ impl CourseBrief {
         }
         if let Some(raw_ms) = self.vs_public_ms {
             let ms = match self.pace_ratio {
-                Some(rho) if rho.is_finite() && rho > 1.0 && raw_ms > 0 => {
-                    (raw_ms as f64 / rho).round() as i64
-                }
+                Some(rho) if rho.is_finite() && rho > 1.0 && raw_ms > 0 => (raw_ms as f64 / rho).round() as i64,
                 _ => raw_ms,
             };
             v.push(split_phrase(self.public_ref.subject(), ms));
@@ -269,7 +267,11 @@ pub fn arbitrate_rag_with_telemetry(
     label: &str,
 ) -> (TelemetryArbiterVerdict, Option<String>) {
     let clean = prompt_label(label);
-    let subject = if clean.is_empty() { "이 구간".to_string() } else { format!("'{clean}'") };
+    let subject = if clean.is_empty() {
+        "이 구간".to_string()
+    } else {
+        format!("'{clean}'")
+    };
     match (rag_tier, nav_tier) {
         (TelemetryTier::Premium, TelemetryTier::Premium) => (
             TelemetryArbiterVerdict::SynergyBothPremium,
@@ -283,7 +285,9 @@ pub fn arbitrate_rag_with_telemetry(
         ),
         (TelemetryTier::Unrated | TelemetryTier::Neutral, TelemetryTier::Premium) => (
             TelemetryArbiterVerdict::UndocumentedShortcut,
-            Some(format!("[실측 지름길] {subject} — 글 공략은 없으나 최근 유저 실측으로 검증된 빠른 경로")),
+            Some(format!(
+                "[실측 지름길] {subject} — 글 공략은 없으나 최근 유저 실측으로 검증된 빠른 경로"
+            )),
         ),
         (TelemetryTier::Discount, TelemetryTier::Discount) => (
             TelemetryArbiterVerdict::SharedTrap,
@@ -974,7 +978,11 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("[차분한 나침반 2/4]"), "{}", lines[0]);
         for banned in ["느림", "빠름", "초", "4.5", "8.2"] {
-            assert!(!lines[0].contains(banned), "calm compass must hide stopwatch delta {banned}: {}", lines[0]);
+            assert!(
+                !lines[0].contains(banned),
+                "calm compass must hide stopwatch delta {banned}: {}",
+                lines[0]
+            );
         }
         let bare = build_fast_path_prompt(&Situation::default());
         let with_calm = build_fast_path_prompt(&Situation {
@@ -1046,16 +1054,28 @@ mod tests {
         use premium_discount_window::{dock_clear_of, dock_position, PxRect, Stage, WorkArea};
 
         fn overlay_px(p: premium_discount_window::Position, size: premium_discount_window::Size, scale: f64) -> PxRect {
-            let (w, h) = ((size.width as f64 * scale).round() as i32, (size.height as f64 * scale).round() as i32);
+            let (w, h) = (
+                (size.width as f64 * scale).round() as i32,
+                (size.height as f64 * scale).round() as i32,
+            );
             PxRect::new(p.x, p.y, p.x + w, p.y + h)
         }
         fn iou(a: PxRect, b: PxRect) -> f64 {
             let inter = a.intersect(b).map_or(0, PxRect::area) as f64;
             let union = (a.area() + b.area()) as f64 - inter;
-            if union <= 0.0 { 0.0 } else { inter / union }
+            if union <= 0.0 {
+                0.0
+            } else {
+                inter / union
+            }
         }
 
-        let area = WorkArea { x: 0, y: 0, width: 2560, height: 1392 };
+        let area = WorkArea {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1392,
+        };
         let (scale, zoom) = (1.5, 4.0);
         let (vw, vh) = ((2560.0 / zoom) as i32, (1440.0 / zoom) as i32);
         let view = |cx: i32, cy: i32| {

@@ -203,11 +203,7 @@ impl SpokenSlotLock {
 
     /// Phase 7 Part 2 (`AC-04`): 스크린리더 활성 시 번호 잠금 창을 20초로 확장한다.
     pub fn set_screen_reader_mode(&mut self, active: bool) {
-        self.hold_ms = if active {
-            SPOKEN_LOCK_HOLD_SR_MS
-        } else {
-            SPOKEN_LOCK_HOLD_MS
-        };
+        self.hold_ms = if active { SPOKEN_LOCK_HOLD_SR_MS } else { SPOKEN_LOCK_HOLD_MS };
     }
 }
 

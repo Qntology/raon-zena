@@ -576,15 +576,19 @@ impl Scene {
             for item in &items[..max_rows] {
                 let local_chip = tier_chip("나", item.pair.local_tier, item.pair.local_wl);
                 let global_chip = tier_chip("전체", item.pair.global_tier, item.pair.global_up_down);
-                let up_mark = if item.pinned == Some(UserPin::Promoted) { "【▲】" } else { "[▲]" };
-                let down_mark = if item.pinned == Some(UserPin::Demoted) { "【▼】" } else { "[▼]" };
-                keys.push(format!(
-                    "{}\n{local_chip} · {global_chip}  {up_mark} {down_mark}",
-                    item.label
-                ));
+                let up_mark = if item.pinned == Some(UserPin::Promoted) {
+                    "【▲】"
+                } else {
+                    "[▲]"
+                };
+                let down_mark = if item.pinned == Some(UserPin::Demoted) {
+                    "【▼】"
+                } else {
+                    "[▼]"
+                };
+                keys.push(format!("{}\n{local_chip} · {global_chip}  {up_mark} {down_mark}", item.label));
             }
-            let cache_matches = self.drawer_rows.len() == keys.len()
-                && self.drawer_rows.iter().zip(&keys).all(|((k, _), want)| k == want);
+            let cache_matches = self.drawer_rows.len() == keys.len() && self.drawer_rows.iter().zip(&keys).all(|((k, _), want)| k == want);
             if !cache_matches {
                 self.drawer_rows.clear();
                 for k in &keys {
@@ -645,14 +649,9 @@ impl Scene {
             if !cache_matches {
                 self.badge_sprites.clear();
                 for (label, border, cg) in &keys {
-                    if let Some(img) =
-                        self.text
-                            .render_box(label, "", false, badge_w, &BoxStyle::badge(px, *border, *cg))
-                    {
-                        self.badge_sprites.push((
-                            format!("{label}|{cg}"),
-                            self.sprites.sprite(device, queue, img.w, img.h, &img.rgba),
-                        ));
+                    if let Some(img) = self.text.render_box(label, "", false, badge_w, &BoxStyle::badge(px, *border, *cg)) {
+                        self.badge_sprites
+                            .push((format!("{label}|{cg}"), self.sprites.sprite(device, queue, img.w, img.h, &img.rgba)));
                     }
                 }
             }
@@ -738,13 +737,8 @@ impl Scene {
             }
         }
         // ---- pass 3: Stage 0/1/2 overlay chrome, 1–9 badges, speech bubble + chat box
-        let has_ui = show_pill
-            || show_rejection
-            || show_drop_hint
-            || drawer_draw_count > 0
-            || badge_draw_count > 0
-            || show_bubble
-            || show_input;
+        let has_ui =
+            show_pill || show_rejection || show_drop_hint || drawer_draw_count > 0 || badge_draw_count > 0 || show_bubble || show_input;
         if has_ui {
             let mut rp = begin(enc, color, depth, false, "pass3.bubble");
             if let (true, Some((_, s))) = (show_pill, &self.pill) {

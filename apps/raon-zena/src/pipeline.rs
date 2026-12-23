@@ -22,32 +22,27 @@
 //!   while tab / `cc` tracking continues.
 
 use crate::browser_uia::{
-    build_web_nav_overlay, is_browser_exe, precompute_label_similarity, AccessibleCommitGuardState,
-    AsyncBrowserUiaWorker, BrowserSessionTracker, CommitGuardStep, NavBadge, NavBadgeOverlay,
-    ScanRequest, TabTransition, UiaInteractiveRegion,
+    build_web_nav_overlay, is_browser_exe, precompute_label_similarity, AccessibleCommitGuardState, AsyncBrowserUiaWorker,
+    BrowserSessionTracker, CommitGuardStep, NavBadge, NavBadgeOverlay, ScanRequest, TabTransition, UiaInteractiveRegion,
 };
 use crate::capture::FrameSource;
 use crate::lexicon::LexiconMsg;
 use crate::llm::{JobHandler, LlmJob, LlmWorker, PrivacyWatch};
 use crate::pd_bridge::{
-    default_quarantine_path, detect_seed_phrase_checked, filter_dormant_game_overlays,
-    topic_hash_id, AsyncQueryKind, AsyncQueryOutcome, AsyncQueryRequest, AsyncQueryWorker,
-    DropOutcome, OverlaySyncView, PdBridge, RagCoordinator, RagOutcome,
+    default_quarantine_path, detect_seed_phrase_checked, filter_dormant_game_overlays, topic_hash_id, AsyncQueryKind, AsyncQueryOutcome,
+    AsyncQueryRequest, AsyncQueryWorker, DropOutcome, OverlaySyncView, PdBridge, RagCoordinator, RagOutcome,
 };
 use crate::watcher::{ScreenFrame, ScreenObservation};
 use nlp_nms_router::{Caught, Hit, NlpNmsRouter, RouterInput};
 use premium_discount_nav::{
-    evaluate_privacy, payment_route, receipt_finish_page, BehaviorParams, Event as NavEvent,
-    FrictionAlertStage, FrictionBaselines, LiveEpisodeWindow, PrivacyProbeInput, PrivacyShield,
-    PrivacyStateMachine, PrivacyTrigger, Signal as NavSignal, StickyNumberer, SurfaceSignature,
-    ZeroPixelProbe, PRIVACY_PURGE_MS,
+    evaluate_privacy, payment_route, receipt_finish_page, BehaviorParams, Event as NavEvent, FrictionAlertStage, FrictionBaselines,
+    LiveEpisodeWindow, PrivacyProbeInput, PrivacyShield, PrivacyStateMachine, PrivacyTrigger, Signal as NavSignal, StickyNumberer,
+    SurfaceSignature, ZeroPixelProbe, PRIVACY_PURGE_MS,
 };
 use premium_discount_schema::envelope;
+use premium_discount_window::{assess_surfaces, foreground_window, visible_windows_intersecting, PxRect};
 use raon_vision::naflex::bgra_to_rgb;
 use raon_vision::{extract_rois, LogLumSensor, PurgableSensor, RoiTracker};
-use premium_discount_window::{
-    assess_surfaces, foreground_window, visible_windows_intersecting, PxRect,
-};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,13 +50,11 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zena_core::avatar::viseme_timeline;
-use zena_core::brief::{
-    arbitrate_rag_with_telemetry, CourseBrief, NextStepHint, TelemetryTier, WebCoachBrief,
-};
+use zena_core::brief::{arbitrate_rag_with_telemetry, CourseBrief, NextStepHint, TelemetryTier, WebCoachBrief};
 use zena_core::claims::PackedVerdictSlot;
 use zena_core::coach::{
-    route_proactive_with_reflex, CoachEvidence, CoachingFatigueController, EphemeralOffer,
-    InterruptSignals, PendingCoach, PendingCoachHook, ProactiveRoute, ReflexCompiler,
+    route_proactive_with_reflex, CoachEvidence, CoachingFatigueController, EphemeralOffer, InterruptSignals, PendingCoach,
+    PendingCoachHook, ProactiveRoute, ReflexCompiler,
 };
 use zena_core::cues::{cue, cue_for_reason, CuePlayer};
 use zena_core::exposure::{ExposureLedger, ExposureRole, ExposureTargetKind};
@@ -71,20 +64,12 @@ use zena_core::loop_route::{plan_surface_switch, SurfaceDimension};
 use zena_core::nav_target::SpokenSlotLock;
 use zena_core::prompt::{build_fast_path_prompt, Dialogue, Situation};
 use zena_core::reaction::{Observation, ReactionLevel, ReactionRouter};
-use zena_core::reference::{
-    normalize_cc, CoalesceOutcome, FocusedRegion, ScreenAnchorSnapshot, SpeechCoalescer,
-    TopicTracker,
-};
+use zena_core::reference::{normalize_cc, CoalesceOutcome, FocusedRegion, ScreenAnchorSnapshot, SpeechCoalescer, TopicTracker};
 use zena_core::session::{Proactive, ProactiveTimer, SessionTracker};
 use zena_core::stream::{StreamEvent, ToolCallStream};
-use zena_core::tools::{
-    BodyMotion, EmotionState, GazeTarget, SystemCommand, ToolCall, WindowLayerMode, ZenaAssetArgs,
-    ZenaAvatarArgs,
-};
+use zena_core::tools::{BodyMotion, EmotionState, GazeTarget, SystemCommand, ToolCall, WindowLayerMode, ZenaAssetArgs, ZenaAvatarArgs};
 use zena_lexicon::{Action, Express, ExpressLevel, Lexicon, VisionKind};
-use zena_verdict::{
-    AttributionCandidate, CreditTargetKind, FeedbackContext, FeedbackToken, Tier, UserPin,
-};
+use zena_verdict::{AttributionCandidate, CreditTargetKind, FeedbackContext, FeedbackToken, Tier, UserPin};
 
 /// Actions sent from the overlay UI thread back to the pipeline worker.
 #[derive(Debug, Clone)]
@@ -152,7 +137,9 @@ pub enum AvatarCmd {
     /// Switch the avatar track / put on or take off an accessory.
     Asset(ZenaAssetArgs),
     /// Privacy lock transition (`PrivacyStateMachine` locked ↔ normal, PS-12).
-    PrivacyLock { locked: bool },
+    PrivacyLock {
+        locked: bool,
+    },
     /// Immediately clears speech bubble & TTS (no 2.5 s linger).
     ClearSpeech,
     /// 1–9 numbered overlay badges for the active screen / browser tab.
@@ -328,19 +315,8 @@ pub struct ExpressionPlayer {
 }
 
 impl ExpressionPlayer {
-    pub fn play(
-        &mut self,
-        key: &str,
-        e: &Express,
-        gaze: Option<GazeTarget>,
-        now: u64,
-        gap_ms: u64,
-    ) -> Option<AvatarCmd> {
-        if self
-            .last_ms
-            .get(key)
-            .is_some_and(|&t| now.saturating_sub(t) < gap_ms)
-        {
+    pub fn play(&mut self, key: &str, e: &Express, gaze: Option<GazeTarget>, now: u64, gap_ms: u64) -> Option<AvatarCmd> {
+        if self.last_ms.get(key).is_some_and(|&t| now.saturating_sub(t) < gap_ms) {
             return None;
         }
         self.last_ms.insert(key.to_string(), now);
@@ -407,10 +383,7 @@ fn topic_context(c: &Caught, lex: &Lexicon, screen: Option<&(String, f32)>) -> V
     if let Action::Ask { topic, .. } = &c.action {
         if topic == "screen" || topic == "market" {
             if let Some((key, score)) = screen {
-                let what = lex
-                    .vision_node(key)
-                    .map(|v| v.semantic.clone())
-                    .unwrap_or_else(|| key.clone());
+                let what = lex.vision_node(key).map(|v| v.semantic.clone()).unwrap_or_else(|| key.clone());
                 out.push(format!("지금 화면: {what} (확신도 {:.0}%)", score * 100.0));
             } else {
                 out.push("지금 화면은 아직 모른다.".into());
@@ -496,11 +469,7 @@ pub fn detect_cls_shifted_anchors(
     overlay: &NavBadgeOverlay,
     threshold: f32,
 ) -> HashSet<String> {
-    let screen = overlay
-        .screen_key
-        .as_deref()
-        .unwrap_or(&overlay.cc)
-        .to_string();
+    let screen = overlay.screen_key.as_deref().unwrap_or(&overlay.cc).to_string();
     prev.retain(|(s, _), _| s == &screen);
     let mut shifted = HashSet::new();
     for b in &overlay.badges {
@@ -529,23 +498,14 @@ fn surface_dim_for(cc: &str, is_browser: bool) -> SurfaceDimension {
     }
 }
 
-fn visible_screen_chars(
-    overlay: Option<&NavBadgeOverlay>,
-    web_brief: Option<&WebCoachBrief>,
-) -> usize {
+fn visible_screen_chars(overlay: Option<&NavBadgeOverlay>, web_brief: Option<&WebCoachBrief>) -> usize {
     let badge_chars: usize = overlay
         .map(|ov| ov.badges.iter().map(|b| b.label.chars().count()).sum())
         .unwrap_or(0);
     let brief_chars: usize = web_brief
         .map(|w| {
-            w.primary
-                .as_ref()
-                .map(|p| p.label.chars().count())
-                .unwrap_or(0)
-                + w.friction_trap
-                    .as_ref()
-                    .map(|t| t.chars().count())
-                    .unwrap_or(0)
+            w.primary.as_ref().map(|p| p.label.chars().count()).unwrap_or(0)
+                + w.friction_trap.as_ref().map(|t| t.chars().count()).unwrap_or(0)
         })
         .unwrap_or(0);
     badge_chars + brief_chars
@@ -652,13 +612,7 @@ fn apply_surface_switch(
 ) -> anyhow::Result<bool> {
     let linked = pd_bridge.trajectory.linked_ccs(next_cc, wall_ms);
     let has_relay = linked.iter().any(|c| c == &surf.active_cc);
-    let eff = plan_surface_switch(
-        &surf.active_cc,
-        next_cc,
-        surf.active_surface_dim,
-        next_dim,
-        has_relay,
-    );
+    let eff = plan_surface_switch(&surf.active_cc, next_cc, surf.active_surface_dim, next_dim, has_relay);
     if !eff.changed {
         return Ok(false);
     }
@@ -789,8 +743,7 @@ fn process_badge_pick(
             let labels: Vec<&str> = ov.badges.iter().map(|x| x.label.as_str()).collect();
             let spread = |f: fn(&NavBadge) -> f32| {
                 let v: Vec<f32> = ov.badges.iter().map(f).collect();
-                v.iter().cloned().fold(f32::MIN, f32::max)
-                    - v.iter().cloned().fold(f32::MAX, f32::min)
+                v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)
             };
             let vertical = spread(|x| x.rect.center().0) < spread(|x| x.rect.center().1);
             pd_bridge.on_badge_picked(
@@ -812,12 +765,7 @@ fn process_badge_pick(
     Ok(true)
 }
 
-pub fn run(
-    mut src: Box<dyn FrameSource>,
-    links: Links,
-    mut lexicon: Lexicon,
-    cfg: PipelineConfig,
-) -> anyhow::Result<()> {
+pub fn run(mut src: Box<dyn FrameSource>, links: Links, mut lexicon: Lexicon, cfg: PipelineConfig) -> anyhow::Result<()> {
     let Links {
         llm,
         utterances,
@@ -858,9 +806,7 @@ pub fn run(
         ask_epoch.clone(),
         privacy_epoch.clone(),
         cfg.consent_share_outcomes,
-        cfg.quarantine_path
-            .clone()
-            .unwrap_or_else(default_quarantine_path),
+        cfg.quarantine_path.clone().unwrap_or_else(default_quarantine_path),
     );
     let mut privacy_sm = PrivacyStateMachine::new();
     let mut live_episode = LiveEpisodeWindow::new("desktop.local", "screen:init", 0);
@@ -891,9 +837,7 @@ pub fn run(
             sl.set_screen_reader_mode(true);
         }
     }
-    let browser_worker = cfg
-        .enable_host_probes
-        .then(AsyncBrowserUiaWorker::spawn_platform);
+    let browser_worker = cfg.enable_host_probes.then(AsyncBrowserUiaWorker::spawn_platform);
     let query_worker = AsyncQueryWorker::<AsyncQueryMeta>::spawn(
         pd_bridge.rag.clone(),
         pd_bridge.sync_loop.clone(),
@@ -959,20 +903,11 @@ pub fn run(
                     OverlayAction::DraggingChanged(d) => user_dragging = d,
                     OverlayAction::AvatarHidden(h) => avatar_hidden = h,
                     OverlayAction::DropNote { cc, to, text } => {
-                        let target_cc = if cc.trim().is_empty() {
-                            surf.active_cc.clone()
-                        } else {
-                            cc
-                        };
+                        let target_cc = if cc.trim().is_empty() { surf.active_cc.clone() } else { cc };
                         match pd_bridge.enqueue_drop(&target_cc, to.as_deref(), &text, wall_ms) {
                             DropOutcome::BlockedPii { reaction } => {
                                 out.send(
-                                    plain_line_cmd(
-                                        &reaction,
-                                        EmotionState::Worried,
-                                        BodyMotion::HideCrouch,
-                                        ReactionLevel::Lv2Cached,
-                                    ),
+                                    plain_line_cmd(&reaction, EmotionState::Worried, BodyMotion::HideCrouch, ReactionLevel::Lv2Cached),
                                     now,
                                     &mut proactive,
                                 )?;
@@ -1030,10 +965,7 @@ pub fn run(
                         let view = pd_bridge.poll_overlay_view(Some(&surf.active_cc), wall_ms);
                         out.send(AvatarCmd::SyncStatus(view), now, &mut proactive)?;
                     }
-                    OverlayAction::BadgePicked {
-                        number,
-                        commit_guarded,
-                    } => {
+                    OverlayAction::BadgePicked { number, commit_guarded } => {
                         if process_badge_pick(
                             number,
                             commit_guarded,
@@ -1057,8 +989,11 @@ pub fn run(
                     OverlayAction::ShutdownStarted => {
                         shutting_down = true;
                         let to_wall = wall_ms - now_i64;
-                        let frozen: Vec<(i64, i64)> =
-                            privacy_sm.active_frozen_spans(now_i64).iter().map(|(a, b)| (a + to_wall, b + to_wall)).collect();
+                        let frozen: Vec<(i64, i64)> = privacy_sm
+                            .active_frozen_spans(now_i64)
+                            .iter()
+                            .map(|(a, b)| (a + to_wall, b + to_wall))
+                            .collect();
                         let _ = pd_bridge.on_app_left(&frozen);
                         pd_bridge.shutdown();
                         if let Some(l) = &router.models.sds {
@@ -1087,11 +1022,7 @@ pub fn run(
         // 3. Dictionary hot reload.
         for lex in reloads.try_iter() {
             router.reload(&lex);
-            eprintln!(
-                "[lexicon] router now on revision {} ({} domains)",
-                lex.version,
-                router.bank.len()
-            );
+            eprintln!("[lexicon] router now on revision {} ({} domains)", lex.version, router.bank.len());
             lexicon = lex;
         }
 
@@ -1134,9 +1065,7 @@ pub fn run(
             } = res.meta;
             let job_epoch = match res.outcome {
                 AsyncQueryOutcome::Rag(RagOutcome::Ready { epoch, slots, .. }) => {
-                    if let Some(arbiter_line) =
-                        hybrid_arbiter_context_line(&slots, overlay_snapshot.as_ref())
-                    {
+                    if let Some(arbiter_line) = hybrid_arbiter_context_line(&slots, overlay_snapshot.as_ref()) {
                         context.push(arbiter_line);
                     }
                     if let Some(sess) = situation.session.as_mut() {
@@ -1162,22 +1091,14 @@ pub fn run(
                 epoch: job_epoch,
                 privacy: Some(PrivacyWatch::capture(&privacy_epoch)),
             }) {
-                out.send(
-                    cached_cue(&mut cues, reason, polar, ReactionLevel::Lv2Cached),
-                    now,
-                    &mut proactive,
-                )?;
+                out.send(cached_cue(&mut cues, reason, polar, ReactionLevel::Lv2Cached), now, &mut proactive)?;
             }
         }
 
         // 5. Async Browser UIA snapshot handling (Scenario 5 WA-09 / WA-10 + UIA sensitive tree veto).
         if let Some(worker) = &browser_worker {
             if let Some(snap) = worker.try_recv_latest() {
-                let raw_regions: Vec<premium_discount_nav::Region> = snap
-                    .regions
-                    .iter()
-                    .map(UiaInteractiveRegion::to_nav_region)
-                    .collect();
+                let raw_regions: Vec<premium_discount_nav::Region> = snap.regions.iter().map(UiaInteractiveRegion::to_nav_region).collect();
                 let snap_sensitive = raw_regions.iter().any(|r| r.sensitive);
                 surf.last_uia_regions = raw_regions;
                 match browser_tracker.observe(&snap) {
@@ -1191,11 +1112,7 @@ pub fn run(
                         surf.active_nav_overlay = None;
                         surf.active_defeat_trap = None;
                         sticky_numberer.reset();
-                        let _ = out.send(
-                            AvatarCmd::NavBadges(NavBadgeOverlay::default()),
-                            now,
-                            &mut proactive,
-                        );
+                        let _ = out.send(AvatarCmd::NavBadges(NavBadgeOverlay::default()), now, &mut proactive);
                     }
                     TabTransition::PendingUrlResolution { .. } => {}
                     TabTransition::ActiveTab { cc, page_hash, .. } => {
@@ -1220,13 +1137,7 @@ pub fn run(
                             if surf.active_screen_key != *ph {
                                 let done = live_episode.flush_completed(ph, now_i64);
                                 if let Some(done) = &done {
-                                    friction_baselines.decide(
-                                        &surf.active_cc,
-                                        &surf.active_screen_key,
-                                        None,
-                                        done,
-                                        &behavior_params,
-                                    );
+                                    friction_baselines.decide(&surf.active_cc, &surf.active_screen_key, None, done, &behavior_params);
                                 }
                                 // the 1-hop outcome of the last badge pick, and the new screen as a checkpoint
                                 pd_bridge.on_screen_changed(
@@ -1272,17 +1183,13 @@ pub fn run(
                             }
                         } else if web_badges_allowed(&privacy_sm) {
                             // No badges for a page read during a privacy lock; the tracking above keeps running.
-                            let locked_mask = spoken_lock
-                                .lock()
-                                .map(|s| s.mask(now))
-                                .unwrap_or(0);
+                            let locked_mask = spoken_lock.lock().map(|s| s.mask(now)).unwrap_or(0);
                             let embedder = router.models.embedder.clone();
                             // Phase 4 Part 3 + Phase 6 Part 3 (`CN2-55`, `CN2-78`):
                             // 빈 `&[]` 대신 3-소스 병합 라이브 `WebAnalyticTierRow` 를 투입한다!
                             let visible_labels: Vec<&str> = snap.regions.iter().map(|r| r.label.as_str()).collect();
                             let live_web_rows = pd_bridge.live_web_rows_with_choices(&cc, &visible_labels, wall_ms);
-                            let label_sim =
-                                precompute_label_similarity(&embedder, &live_web_rows, &snap.regions);
+                            let label_sim = precompute_label_similarity(&embedder, &live_web_rows, &snap.regions);
                             if let Some((badge_ov, web_brief)) = build_web_nav_overlay(
                                 &snap,
                                 &live_web_rows,
@@ -1298,13 +1205,9 @@ pub fn run(
                                         m.register_label(&b.anchor, &b.label);
                                     }
                                 }
-                                surf.shifted_anchors = detect_cls_shifted_anchors(
-                                    &mut surf.prev_badge_centers,
-                                    &badge_ov,
-                                    CLS_SHIFT_HOLD_THRESHOLD,
-                                );
-                                surf.active_course_brief =
-                                    build_course_brief_from_overlay(&badge_ov, screen_reader_mode);
+                                surf.shifted_anchors =
+                                    detect_cls_shifted_anchors(&mut surf.prev_badge_centers, &badge_ov, CLS_SHIFT_HOLD_THRESHOLD);
+                                surf.active_course_brief = build_course_brief_from_overlay(&badge_ov, screen_reader_mode);
                                 surf.active_web_brief = Some(web_brief);
                                 surf.active_nav_overlay = Some(badge_ov.clone());
                                 let _ = out.send(AvatarCmd::NavBadges(badge_ov), now, &mut proactive);
@@ -1316,8 +1219,7 @@ pub fn run(
         }
 
         // 6. Scenario 6: 500 ms ZeroPixelProbe + PrivacyStateMachine (replaces fixed 60 s timer).
-        let should_probe =
-            now.saturating_sub(last_probe_ms) >= 500 || vision_privacy_hit || uia_sensitive_hit;
+        let should_probe = now.saturating_sub(last_probe_ms) >= 500 || vision_privacy_hit || uia_sensitive_hit;
         if should_probe {
             last_probe_ms = now;
             let mut probe_trigger = None;
@@ -1385,9 +1287,7 @@ pub fn run(
                     .iter()
                     .filter_map(|&(rx, ry, rw, rh)| premium_discount_nav::Rect::new(rx, ry, rw, rh))
                     .collect();
-                let seed_in_title = fg_window
-                    .as_ref()
-                    .is_some_and(|w| detect_seed_phrase_checked(&w.title).is_some());
+                let seed_in_title = fg_window.as_ref().is_some_and(|w| detect_seed_phrase_checked(&w.title).is_some());
                 let shield = evaluate_privacy(&PrivacyProbeInput {
                     regions: &surf.last_uia_regions,
                     os_capture_protected: surface_verdict.capture_protected(),
@@ -1517,13 +1417,7 @@ pub fn run(
                     scene_link = Some(o.link.clone());
                     if surf.active_screen_key != o.key {
                         if let Some(done) = live_episode.flush_completed(&o.key, now_i64) {
-                            friction_baselines.decide(
-                                &surf.active_cc,
-                                &surf.active_screen_key,
-                                None,
-                                &done,
-                                &behavior_params,
-                            );
+                            friction_baselines.decide(&surf.active_cc, &surf.active_screen_key, None, &done, &behavior_params);
                         }
                         surf.active_screen_key = o.key.clone();
                         progress_advanced = true;
@@ -1551,13 +1445,9 @@ pub fn run(
                             }
                             let linked_ccs = pd_bridge.trajectory.linked_ccs(&surf.active_cc, wall_ms);
                             let cands = active_credit_candidates_meta(&mut exposure_ledger, &linked_ccs, now);
-                            let outbound = pd_bridge.verdicts.apply_outcome_credit(
-                                &cands,
-                                -1,
-                                wall_ms,
-                                shielded,
-                                &mut pd_bridge.vote_gate,
-                            );
+                            let outbound = pd_bridge
+                                .verdicts
+                                .apply_outcome_credit(&cands, -1, wall_ms, shielded, &mut pd_bridge.vote_gate);
                             for (id, sign) in outbound {
                                 pd_bridge.send_outcome_vote(&id, sign);
                             }
@@ -1568,13 +1458,9 @@ pub fn run(
                             surf.active_defeat_trap = None;
                             let linked_ccs = pd_bridge.trajectory.linked_ccs(&surf.active_cc, wall_ms);
                             let cands = active_credit_candidates_meta(&mut exposure_ledger, &linked_ccs, now);
-                            let outbound = pd_bridge.verdicts.apply_outcome_credit(
-                                &cands,
-                                1,
-                                wall_ms,
-                                false,
-                                &mut pd_bridge.vote_gate,
-                            );
+                            let outbound = pd_bridge
+                                .verdicts
+                                .apply_outcome_credit(&cands, 1, wall_ms, false, &mut pd_bridge.vote_gate);
                             for (id, sign) in outbound {
                                 pd_bridge.send_outcome_vote(&id, sign);
                             }
@@ -1657,20 +1543,14 @@ pub fn run(
                     match speech_coalescer.push(&clean, now) {
                         CoalesceOutcome::Buffering => {}
                         CoalesceOutcome::Ready(merged) | CoalesceOutcome::CancelledAndReplaced(merged) => {
-                            inputs.push(RouterInput::Utterance {
-                                text: merged,
-                                t_ms: now,
-                            });
+                            inputs.push(RouterInput::Utterance { text: merged, t_ms: now });
                         }
                     }
                 }
             }
         }
         if let Some(flushed) = speech_coalescer.flush_if_due(now) {
-            inputs.push(RouterInput::Utterance {
-                text: flushed,
-                t_ms: now,
-            });
+            inputs.push(RouterInput::Utterance { text: flushed, t_ms: now });
         }
         let user_spoke = !inputs.is_empty();
         if user_spoke {
@@ -1679,9 +1559,7 @@ pub fn run(
             session.affinity(0.01);
             for inp in &inputs {
                 if let RouterInput::Utterance { text, .. } = inp {
-                    if let Some(confirmed_num) =
-                        surf.commit_guard.on_explicit_confirm_phrase(text, now)
-                    {
+                    if let Some(confirmed_num) = surf.commit_guard.on_explicit_confirm_phrase(text, now) {
                         progress_advanced = true;
                         out.send(
                             plain_line_cmd(
@@ -1720,10 +1598,8 @@ pub fn run(
         // 10. Scenario 4: consume `routed.feedback` via pragmatic feedback extractor!
         if !routed.feedback.is_empty() {
             let fb_ctx = FeedbackContext {
-                recent_defeat_within_15s: last_defeat_ms
-                    .is_some_and(|t| now.saturating_sub(t) <= 15_000),
-                recent_victory_within_15s: last_victory_ms
-                    .is_some_and(|t| now.saturating_sub(t) <= 15_000),
+                recent_defeat_within_15s: last_defeat_ms.is_some_and(|t| now.saturating_sub(t) <= 15_000),
+                recent_victory_within_15s: last_victory_ms.is_some_and(|t| now.saturating_sub(t) <= 15_000),
                 high_friction_burst: session.tension(now) >= 0.6,
             };
             let active_exposed = exposure_ledger.active_in_window(&surf.active_cc, now);
@@ -1744,14 +1620,10 @@ pub fn run(
                     .last()
                     .map(|e| e.record_id.clone())
                     .unwrap_or_else(|| surf.active_cc.clone());
-                if let Some(extracted) = pd_bridge.verdicts.apply_spoken_feedback(
-                    &target_id,
-                    &fb.utterance,
-                    &toks,
-                    &fb_ctx,
-                    1.0,
-                    wall_ms,
-                ) {
+                if let Some(extracted) = pd_bridge
+                    .verdicts
+                    .apply_spoken_feedback(&target_id, &fb.utterance, &toks, &fb_ctx, 1.0, wall_ms)
+                {
                     if extracted.shield_defeat_outcome {
                         defeat_shielded_until_ms = now + 15_000;
                     }
@@ -1828,10 +1700,8 @@ pub fn run(
         }
         if let Some((l, p, s)) = routed.events.iter().max_by(|a, b| a.2.total_cmp(&b.2)) {
             let tr = tracks.iter().min_by(|a, b| {
-                let da = (a.roi.polar.r - p.r).abs()
-                    + (a.roi.polar.theta_deg - p.theta_deg).abs() / 360.0;
-                let db = (b.roi.polar.r - p.r).abs()
-                    + (b.roi.polar.theta_deg - p.theta_deg).abs() / 360.0;
+                let da = (a.roi.polar.r - p.r).abs() + (a.roi.polar.theta_deg - p.theta_deg).abs() / 360.0;
+                let db = (b.roi.polar.r - p.r).abs() + (b.roi.polar.theta_deg - p.theta_deg).abs() / 360.0;
                 da.total_cmp(&db)
             });
             obs.polar = Some(*p);
@@ -1844,8 +1714,7 @@ pub fn run(
         let mut high_tension_combat = session.tension(now) >= zena_core::coach::COMBAT_TENSION;
         if obs.user_query.is_some() || obs.polar.is_some() {
             let d = reactions.route(&obs, now);
-            high_tension_combat =
-                InterruptSignals::combat_from(d.level, d.reason, session.tension(now));
+            high_tension_combat = InterruptSignals::combat_from(d.level, d.reason, session.tension(now));
             if obs.user_query.is_none() && d.level >= ReactionLevel::Lv2Cached {
                 session.combat(obs.energy, now);
             }
@@ -1866,11 +1735,7 @@ pub fn run(
                 }
                 ReactionLevel::Lv2Cached => {
                     if !privacy_locked {
-                        out.send(
-                            cached_cue(&mut cues, d.reason, obs.polar, d.level),
-                            now,
-                            &mut proactive,
-                        )?;
+                        out.send(cached_cue(&mut cues, d.reason, obs.polar, d.level), now, &mut proactive)?;
                     }
                 }
                 ReactionLevel::Lv3Coaching => {
@@ -1897,10 +1762,7 @@ pub fn run(
                             d.reason,
                             query
                                 .as_ref()
-                                .map(|q| format!(
-                                    " → {} ({:?} {:.2} on '{}'): {}",
-                                    q.key, q.hit, q.score, q.span, q.utterance
-                                ))
+                                .map(|q| format!(" → {} ({:?} {:.2} on '{}'): {}", q.key, q.hit, q.score, q.span, q.utterance))
                                 .unwrap_or_default(),
                             sit.history.len()
                         );
@@ -2000,16 +1862,8 @@ pub fn run(
                                 surf.active_nav_overlay.as_ref(),
                                 now,
                             );
-                            let extracted: Vec<String> = (!q.span.trim().is_empty())
-                                .then(|| q.span.clone())
-                                .into_iter()
-                                .collect();
-                            let plan = topic_tracker.resolve_and_plan(
-                                &q.utterance,
-                                &extracted,
-                                &screen_snap,
-                                now,
-                            );
+                            let extracted: Vec<String> = (!q.span.trim().is_empty()).then(|| q.span.clone()).into_iter().collect();
+                            let plan = topic_tracker.resolve_and_plan(&q.utterance, &extracted, &screen_snap, now);
                             if let Some(guard_line) = plan.context_guard() {
                                 context.push(guard_line);
                             }
@@ -2089,18 +1943,9 @@ pub fn run(
         };
 
         if !privacy_locked && fatigue.allows_proactive() {
-            let vis_chars = visible_screen_chars(
-                surf.active_nav_overlay.as_ref(),
-                surf.active_web_brief.as_ref(),
-            )
-            .max(if screen_reader_mode { 120 } else { 0 });
-            let live_reading = live_episode.peek_with_reading_grace(
-                &friction_baselines,
-                now_i64,
-                0,
-                vis_chars,
-                &behavior_params,
-            );
+            let vis_chars = visible_screen_chars(surf.active_nav_overlay.as_ref(), surf.active_web_brief.as_ref())
+                .max(if screen_reader_mode { 120 } else { 0 });
+            let live_reading = live_episode.peek_with_reading_grace(&friction_baselines, now_i64, 0, vis_chars, &behavior_params);
             match live_reading.stage {
                 FrictionAlertStage::PreWarm => {
                     pd_bridge.maybe_prewarm(now, privacy_locked, out.channel_busy(now));
@@ -2173,9 +2018,7 @@ pub fn run(
         // Unprompted chatter / stretch break: gated by all 5 InterruptSignals via `due_gated`!
         if fatigue.allows_proactive() {
             if let Some(kind) = proactive.due_gated(now, session.scene_ms(now), &sig) {
-                if let Some((key, e)) =
-                    lexicon.proactive(scene_link.as_deref(), kind == Proactive::Break)
-                {
+                if let Some((key, e)) = lexicon.proactive(scene_link.as_deref(), kind == Proactive::Break) {
                     let (key, e) = (key.to_string(), e.clone());
                     if let Some(cmd) = expressions.play(&key, &e, None, now, 0) {
                         if let Some(line) = cmd.speech() {
@@ -2224,15 +2067,7 @@ fn deliver_proactive_coach(
         point_at: primary_badge.map(|b| b.number),
     };
     let cur_epoch = ask_epoch.load(Ordering::Acquire);
-    match route_proactive_with_reflex(
-        coach,
-        mode,
-        &evidence,
-        true,
-        cur_epoch,
-        fatigue,
-        reflex_compiler,
-    ) {
+    match route_proactive_with_reflex(coach, mode, &evidence, true, cur_epoch, fatigue, reflex_compiler) {
         ProactiveRoute::Lv3(brief) => {
             let mut sess = session.snapshot(now);
             sess.friction_brief = Some(brief);
@@ -2250,13 +2085,7 @@ fn deliver_proactive_coach(
                 privacy: Some(PrivacyWatch::capture(privacy_epoch)),
             }) {
                 let fallback = "잠깐 막혔어? 다른 경로도 한번 볼까?";
-                fatigue.offer(EphemeralOffer::new(
-                    &coach.cc,
-                    None,
-                    evidence.point_at,
-                    fallback,
-                    now,
-                ));
+                fatigue.offer(EphemeralOffer::new(&coach.cc, None, evidence.point_at, fallback, now));
                 out.send(
                     plain_line_cmd(
                         fallback,
@@ -2270,13 +2099,7 @@ fn deliver_proactive_coach(
             }
         }
         ProactiveRoute::Lv2(cached) => {
-            fatigue.offer(EphemeralOffer::new(
-                &coach.cc,
-                None,
-                cached.point_at,
-                &cached.line,
-                now,
-            ));
+            fatigue.offer(EphemeralOffer::new(&coach.cc, None, cached.point_at, &cached.line, now));
             out.send(
                 plain_line_cmd(
                     &cached.line,
@@ -2319,10 +2142,7 @@ fn build_screen_anchor_snapshot(
 
 /// Phase 6 Part 3 (`CN2-78`): 활성 배지 오버레이에서 `CourseBrief` 를 구축한다.
 /// `Tier::Discount` 함정은 제외하며(`A1`), `calm_compass` 로 스크린 리더 속도 압박을 억제한다(`T1/A2`).
-fn build_course_brief_from_overlay(
-    overlay: &NavBadgeOverlay,
-    calm_compass: bool,
-) -> Option<CourseBrief> {
+fn build_course_brief_from_overlay(overlay: &NavBadgeOverlay, calm_compass: bool) -> Option<CourseBrief> {
     let primary = overlay
         .badges
         .iter()
@@ -2342,10 +2162,7 @@ fn build_course_brief_from_overlay(
 }
 
 /// Phase 6 Part 3 (`CN2-79`): RAG 슬롯(90일 `pd` 트랙)과 실시간 배지(14일 `nav` 트랙) 티어를 4사분면 중재한다.
-fn hybrid_arbiter_context_line(
-    slots: &[PackedVerdictSlot],
-    overlay: Option<&NavBadgeOverlay>,
-) -> Option<String> {
+fn hybrid_arbiter_context_line(slots: &[PackedVerdictSlot], overlay: Option<&NavBadgeOverlay>) -> Option<String> {
     let ov = overlay?;
     let primary = ov.badges.iter().find(|b| !b.unavailable)?;
     let nav_tier = match primary.tier {
@@ -2366,11 +2183,7 @@ fn hybrid_arbiter_context_line(
 }
 
 /// Phase 6 Part 1 & 3 (`CN2-72`, `CN2-80`): 크로스-앱 메타 궤적과 `RagRecord` × `CourseCheckpoint` 시너지 귀속 후보 생성.
-fn active_credit_candidates_meta(
-    ledger: &mut ExposureLedger,
-    linked_ccs: &[String],
-    now_ms: u64,
-) -> Vec<AttributionCandidate> {
+fn active_credit_candidates_meta(ledger: &mut ExposureLedger, linked_ccs: &[String], now_ms: u64) -> Vec<AttributionCandidate> {
     let cc_refs: Vec<&str> = linked_ccs.iter().map(String::as_str).collect();
     ledger
         .active_in_meta_trajectory(&cc_refs, now_ms)
@@ -2395,12 +2208,7 @@ fn active_credit_candidates_meta(
         .collect()
 }
 
-fn cached_cue(
-    cues: &mut CuePlayer,
-    reason: &str,
-    polar: Option<zena_core::Polar>,
-    level: ReactionLevel,
-) -> AvatarCmd {
+fn cached_cue(cues: &mut CuePlayer, reason: &str, polar: Option<zena_core::Polar>, level: ReactionLevel) -> AvatarCmd {
     let kind = cue_for_reason(reason);
     let c = cue(kind);
     let line = cues.next_line(kind).to_string();
@@ -2425,9 +2233,7 @@ fn cached_cue(
 /// One streamed event as an avatar command.
 pub fn event_cmd(ev: StreamEvent, level: ReactionLevel) -> Option<AvatarCmd> {
     match ev {
-        StreamEvent::Expression(args) | StreamEvent::Call(ToolCall::ControlZenaAvatar(args)) => {
-            Some(AvatarCmd::Expression { args, level })
-        }
+        StreamEvent::Expression(args) | StreamEvent::Call(ToolCall::ControlZenaAvatar(args)) => Some(AvatarCmd::Expression { args, level }),
         StreamEvent::Speech(text) => {
             let ms = speech_ms(&text);
             Some(AvatarCmd::Speak {
@@ -2437,9 +2243,7 @@ pub fn event_cmd(ev: StreamEvent, level: ReactionLevel) -> Option<AvatarCmd> {
                 level,
             })
         }
-        StreamEvent::Call(ToolCall::ManageZenaSystem(s)) => {
-            Some(AvatarCmd::System(s.command, s.window_layer_mode))
-        }
+        StreamEvent::Call(ToolCall::ManageZenaSystem(s)) => Some(AvatarCmd::System(s.command, s.window_layer_mode)),
         StreamEvent::Call(ToolCall::ManageAvatarAsset(a)) => Some(AvatarCmd::Asset(a)),
         StreamEvent::Rejected { name, error } => {
             eprintln!("[llm] rejected tool call {name}: {error}");
@@ -2454,9 +2258,7 @@ pub fn completion_to_cmds(completion: &str, level: ReactionLevel) -> Vec<AvatarC
     let mut s = ToolCallStream::new();
     let mut ev = s.push(completion);
     ev.extend(s.finish());
-    ev.into_iter()
-        .filter_map(|e| event_cmd(e, level))
-        .collect()
+    ev.into_iter().filter_map(|e| event_cmd(e, level)).collect()
 }
 
 /// The LLM thread's handler: parses the completion while it streams and sends avatar commands at once —
@@ -2537,21 +2339,12 @@ impl JobHandler for StreamToAvatar {
             self.streamed = false;
             return;
         }
-        let mut ev = if self.streamed {
-            Vec::new()
-        } else {
-            self.stream.push(&text)
-        };
+        let mut ev = if self.streamed { Vec::new() } else { self.stream.push(&text) };
         ev.extend(self.stream.finish());
         emit(&self.out, &mut sl, ev, job.level);
         drop(sl);
         if let Some(tx) = &self.replies {
-            let slots = job
-                .situation
-                .session
-                .as_ref()
-                .map(|s| s.verdict_slots.clone())
-                .unwrap_or_default();
+            let slots = job.situation.session.as_ref().map(|s| s.verdict_slots.clone()).unwrap_or_default();
             let _ = tx.send(Reply {
                 user: job.situation.user_query.clone(),
                 zena: self.stream.spoken().to_string(),
@@ -2633,14 +2426,8 @@ mod tests {
         assert_eq!(reply.user.as_deref(), Some("보스 패턴 어떻게 피해?"));
         assert!(reply.zena.contains("반격"), "{reply:?}");
         let cmds: Vec<AvatarCmd> = orx.try_iter().collect();
-        let first_expr = cmds
-            .iter()
-            .position(|c| matches!(c, AvatarCmd::Expression { .. }))
-            .unwrap();
-        let first_speak = cmds
-            .iter()
-            .position(|c| matches!(c, AvatarCmd::Speak { .. }))
-            .unwrap();
+        let first_expr = cmds.iter().position(|c| matches!(c, AvatarCmd::Expression { .. })).unwrap();
+        let first_speak = cmds.iter().position(|c| matches!(c, AvatarCmd::Speak { .. })).unwrap();
         assert!(first_expr < first_speak, "{cmds:?}");
         let spoken: Vec<&str> = cmds.iter().filter_map(AvatarCmd::speech).collect();
         assert_eq!(spoken.join(" "), reply.zena);
@@ -2649,13 +2436,7 @@ mod tests {
     #[test]
     fn dictionary_expressions_rotate_lines_and_respect_the_gap() {
         let lex = Lexicon::bundled();
-        let e = lex
-            .node("emotion.celebrate")
-            .unwrap()
-            .action
-            .express()
-            .unwrap()
-            .clone();
+        let e = lex.node("emotion.celebrate").unwrap().action.express().unwrap().clone();
         let mut p = ExpressionPlayer::default();
         let line = |c: Option<AvatarCmd>| match c {
             Some(AvatarCmd::Act { args, level, .. }) => (args.speech_text, level),
@@ -2666,13 +2447,7 @@ mod tests {
         assert!(p.play("emotion.celebrate", &e, None, 500, 1500).is_none(), "within the gap");
         let (b, _) = line(p.play("emotion.celebrate", &e, None, 2000, 1500));
         assert_ne!(a, b, "the next line of the node");
-        let silent = lex
-            .node("react.combat")
-            .unwrap()
-            .action
-            .express()
-            .unwrap()
-            .clone();
+        let silent = lex.node("react.combat").unwrap().action.express().unwrap().clone();
         assert_eq!(
             line(p.play("react.combat", &silent, None, 0, 1500)),
             (None, ReactionLevel::Lv1Silent)
@@ -2685,10 +2460,7 @@ mod tests {
             0,
         ) {
             Some(AvatarCmd::Act { args, .. }) => {
-                assert_eq!(
-                    args.character_emote,
-                    Some(zena_core::tools::CharacterEmote::ChibiHeart)
-                )
+                assert_eq!(args.character_emote, Some(zena_core::tools::CharacterEmote::ChibiHeart))
             }
             other => panic!("{other:?}"),
         }
@@ -2710,14 +2482,8 @@ mod tests {
         };
         let mut g = ScreenGate::default();
         assert!(g.admit(&obs("vision.stock_chart", VisionKind::Scene, 600), 0));
-        assert!(
-            !g.admit(&obs("vision.stock_chart", VisionKind::Scene, 600), 3000),
-            "same scene"
-        );
-        assert!(
-            g.admit(&obs("vision.coding", VisionKind::Scene, 600), 6000),
-            "the scene changed"
-        );
+        assert!(!g.admit(&obs("vision.stock_chart", VisionKind::Scene, 600), 3000), "same scene");
+        assert!(g.admit(&obs("vision.coding", VisionKind::Scene, 600), 6000), "the scene changed");
         assert!(
             !g.admit(&obs("vision.stock_chart", VisionKind::Scene, 600), 9000),
             "back to a scene seen within its cooldown"
@@ -2751,14 +2517,7 @@ mod tests {
         }
     }
 
-    fn links(
-        llm: LlmWorker,
-    ) -> (
-        Links,
-        Sender<String>,
-        Receiver<AvatarCmd>,
-        Sender<ScreenObservation>,
-    ) {
+    fn links(llm: LlmWorker) -> (Links, Sender<String>, Receiver<AvatarCmd>, Sender<ScreenObservation>) {
         let (utx, urx) = channel();
         let (otx, orx) = channel();
         let (_ltx, lrx) = channel();
@@ -2782,8 +2541,7 @@ mod tests {
 
     #[test]
     fn utterances_and_screen_observations_become_dictionary_expressions() {
-        let (links, utx, orx, stx) =
-            links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
+        let (links, utx, orx, stx) = links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
         let src = Box::new(crate::capture::SyntheticSource::new(160, 90));
         std::thread::spawn(move || run(src, links, Lexicon::bundled(), PipelineConfig::default()));
         utx.send("와 보스 잡았다! 이겼어!".to_string()).unwrap();
@@ -2804,22 +2562,16 @@ mod tests {
         let (mut cheered, mut chart) = (false, false);
         while std::time::Instant::now() < deadline && !(cheered && chart) {
             if let Ok(AvatarCmd::Act { args, .. }) = orx.recv_timeout(Duration::from_millis(200)) {
-                if (args.emotion_state, args.body_motion) == (EmotionState::Excited, BodyMotion::Cheer)
-                {
+                if (args.emotion_state, args.body_motion) == (EmotionState::Excited, BodyMotion::Cheer) {
                     cheered = args.speech_text.is_some();
                 }
-                if args.body_motion == BodyMotion::Think
-                    && args.gaze_target.is_some_and(|g| g.angle_deg < 90.0)
-                {
+                if args.body_motion == BodyMotion::Think && args.gaze_target.is_some_and(|g| g.angle_deg < 90.0) {
                     chart = true;
                 }
             }
         }
         assert!(cheered, "the user's win is played from the dictionary");
-        assert!(
-            chart,
-            "the chart on screen is played from react.market, looking at its peak"
-        );
+        assert!(chart, "the chart on screen is played from react.market, looking at its peak");
     }
 
     #[test]
@@ -2838,29 +2590,16 @@ mod tests {
         links.replies = Some(rrx);
         links.ask_epoch = ask_epoch;
         links.spoken_lock = spoken_lock;
-        std::thread::spawn(move || {
-            run(
-                Box::new(StaticScreen),
-                links,
-                Lexicon::bundled(),
-                PipelineConfig::default(),
-            )
-        });
+        std::thread::spawn(move || run(Box::new(StaticScreen), links, Lexicon::bundled(), PipelineConfig::default()));
         utx.send("제나야 보스 패턴 어떻게 피해?".into()).unwrap();
-        let first = srx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("handled without any frame");
+        let first = srx.recv_timeout(Duration::from_secs(5)).expect("handled without any frame");
         assert!(first.history.is_empty());
         assert!(first.session.is_some());
         std::thread::sleep(Duration::from_millis(300));
         utx.send("제나야 인벤토리 어디 있어?".into()).unwrap();
         let second = srx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(second.history.len(), 1, "{:?}", second.history);
-        assert!(second.history[0]
-            .user
-            .as_deref()
-            .unwrap()
-            .contains("보스 패턴"));
+        assert!(second.history[0].user.as_deref().unwrap().contains("보스 패턴"));
         assert!(!second.history[0].zena.is_empty());
         let prompt = build_fast_path_prompt(&second);
         assert!(prompt.contains("[최근 대화]"));
@@ -2869,8 +2608,7 @@ mod tests {
 
     #[test]
     fn zena_speaks_up_after_a_silence_and_switches_assets_on_request() {
-        let (links, utx, orx, stx) =
-            links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
+        let (links, utx, orx, stx) = links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
         let cfg = PipelineConfig {
             proactive_silence_ms: 400,
             ..Default::default()
@@ -2890,13 +2628,7 @@ mod tests {
         })
         .unwrap();
         let lex = Lexicon::bundled();
-        let coding_lines = &lex
-            .node("proactive.coding")
-            .unwrap()
-            .action
-            .express()
-            .unwrap()
-            .lines;
+        let coding_lines = &lex.node("proactive.coding").unwrap().action.express().unwrap().lines;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut proactive_line = None;
         while std::time::Instant::now() < deadline && proactive_line.is_none() {
@@ -2912,8 +2644,7 @@ mod tests {
         let mut switched = false;
         while std::time::Instant::now() < deadline && !switched {
             if let Ok(AvatarCmd::Asset(a)) = orx.recv_timeout(Duration::from_millis(100)) {
-                switched =
-                    a.action == AssetAction::SwitchTrack && a.track == Some(AvatarTrack::Solidcraft);
+                switched = a.action == AssetAction::SwitchTrack && a.track == Some(AvatarTrack::Solidcraft);
             }
         }
         assert!(switched);
@@ -2926,24 +2657,12 @@ mod tests {
         let ask_epoch = Arc::new(AtomicU64::new(0));
         let llm = LlmWorker::spawn_with_epoch(
             Box::new(Recorder(stx)),
-            StreamToAvatar::with_guards(
-                otx,
-                None,
-                ask_epoch.clone(),
-                Arc::new(Mutex::new(SpokenSlotLock::default())),
-            ),
+            StreamToAvatar::with_guards(otx, None, ask_epoch.clone(), Arc::new(Mutex::new(SpokenSlotLock::default()))),
             ask_epoch.clone(),
         );
         let (mut links, utx, orx, scr_tx) = links(llm);
         links.ask_epoch = ask_epoch;
-        std::thread::spawn(move || {
-            run(
-                Box::new(StaticScreen),
-                links,
-                Lexicon::bundled(),
-                PipelineConfig::default(),
-            )
-        });
+        std::thread::spawn(move || run(Box::new(StaticScreen), links, Lexicon::bundled(), PipelineConfig::default()));
 
         // 1. Valid-checksum BIP-39 seed phrase in chat -> blocked at ingress, NEVER reaches LLM!
         utx.send("제나야 legal winner thank year wave sausage worth useful legal winner thank yellow 이거 뭐야?".into())
@@ -2986,9 +2705,7 @@ mod tests {
         let mut locked_event = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline && !locked_event {
-            if let Ok(AvatarCmd::PrivacyLock { locked: true }) =
-                orx.recv_timeout(Duration::from_millis(80))
-            {
+            if let Ok(AvatarCmd::PrivacyLock { locked: true }) = orx.recv_timeout(Duration::from_millis(80)) {
                 locked_event = true;
             }
         }
@@ -3078,8 +2795,7 @@ mod tests {
 
     #[test]
     fn a_privacy_lock_stops_the_desktop_readback_within_one_tick() {
-        let (links, _utx, orx, scr_tx) =
-            links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
+        let (links, _utx, orx, scr_tx) = links(LlmWorker::spawn(Box::new(TemplateBackend), OnDone(|_, _| {})));
         let log = Arc::new(Mutex::new(Vec::new()));
         let src = RecSource {
             inner: crate::capture::SyntheticSource::new(160, 90),
@@ -3115,9 +2831,7 @@ mod tests {
         let mut locked_event = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline && !locked_event {
-            if let Ok(AvatarCmd::PrivacyLock { locked: true }) =
-                orx.recv_timeout(Duration::from_millis(80))
-            {
+            if let Ok(AvatarCmd::PrivacyLock { locked: true }) = orx.recv_timeout(Duration::from_millis(80)) {
                 locked_event = true;
             }
         }
@@ -3128,11 +2842,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let l = log.lock().unwrap();
         assert!(l.len() > n, "the loop keeps ticking during the lock");
-        assert!(
-            l[n..].iter().all(|&p| p),
-            "every capture after the lock is paused: {:?}",
-            &l[n..]
-        );
+        assert!(l[n..].iter().all(|&p| p), "every capture after the lock is paused: {:?}", &l[n..]);
     }
 
     /// A [`crate::llm::GatedBackend`] worker streaming through `StreamToAvatar` into `out`; returns the worker and
@@ -3278,7 +2988,10 @@ mod tests {
         drop(guard);
         t.join().unwrap();
         let after: Vec<AvatarCmd> = orx.try_iter().collect();
-        assert!(!after.iter().any(is_stream_cmd), "checked after the guard, so nothing is sent: {after:?}");
+        assert!(
+            !after.iter().any(is_stream_cmd),
+            "checked after the guard, so nothing is sent: {after:?}"
+        );
     }
 
     #[test]
@@ -3334,9 +3047,7 @@ mod tests {
         links.ask_epoch = ask;
         links.privacy_epoch = pe;
         links.spoken_lock = sl;
-        std::thread::spawn(move || {
-            run(Box::new(StaticScreen), links, Lexicon::bundled(), PipelineConfig::default())
-        });
+        std::thread::spawn(move || run(Box::new(StaticScreen), links, Lexicon::bundled(), PipelineConfig::default()));
 
         scr_tx.send(privacy_observation()).unwrap();
         until_locked(&orx);
@@ -3388,13 +3099,10 @@ mod tests {
             user_query: Some("보스 패턴 어떻게 피해?".into()),
             ..Default::default()
         };
-        let expected: Vec<String> = completion_to_cmds(
-            &TemplateBackend.generate("", &sit, &mut |_| {}),
-            ReactionLevel::Lv3Coaching,
-        )
-        .iter()
-        .filter_map(|c| c.speech().map(str::to_string))
-        .collect();
+        let expected: Vec<String> = completion_to_cmds(&TemplateBackend.generate("", &sit, &mut |_| {}), ReactionLevel::Lv3Coaching)
+            .iter()
+            .filter_map(|c| c.speech().map(str::to_string))
+            .collect();
         submit_job(&w, || LlmJob {
             prompt: String::new(),
             situation: sit.clone(),
@@ -3420,7 +3128,12 @@ mod tests {
                 number: 1,
                 anchor: "0xcp-easypay".into(),
                 label: "간편결제".into(),
-                rect: Rect { x: 0.2, y: 0.3, w: 0.2, h: 0.1 },
+                rect: Rect {
+                    x: 0.2,
+                    y: 0.3,
+                    w: 0.2,
+                    h: 0.1,
+                },
                 tier: Some(Tier::Premium),
                 commit_guarded: false,
                 unavailable: false,
@@ -3428,13 +3141,7 @@ mod tests {
             occluded_by_overlay: false,
             primary_arrow_deg: None,
         };
-        let snap = build_screen_anchor_snapshot(
-            "shop.example.com",
-            "0xpage1",
-            Some("결제 화면"),
-            Some(&overlay),
-            5_000,
-        );
+        let snap = build_screen_anchor_snapshot("shop.example.com", "0xpage1", Some("결제 화면"), Some(&overlay), 5_000);
         assert_eq!(snap.checkpoint_to.as_deref(), Some("0xcp-easypay"));
         assert_eq!(snap.focused.as_ref().and_then(|f| f.number), Some(1));
         let brief = build_course_brief_from_overlay(&overlay, false).expect("course brief built from live overlay");
@@ -3691,12 +3398,36 @@ mod tests {
 
         // 1st press at t=1000ms focuses & prompts confirmation (does not complete).
         assert!(!process_badge_pick(
-            3, true, false, &mut surf, &mut live_ep, &mut pd_bridge, &mut fatigue, &mut ledger, &mut out, &mut proactive, 1_000, 1_000
-        ).unwrap());
+            3,
+            true,
+            false,
+            &mut surf,
+            &mut live_ep,
+            &mut pd_bridge,
+            &mut fatigue,
+            &mut ledger,
+            &mut out,
+            &mut proactive,
+            1_000,
+            1_000
+        )
+        .unwrap());
         // Tremor double-tap at t=1250ms (< 800ms) is blocked!
         assert!(!process_badge_pick(
-            3, true, false, &mut surf, &mut live_ep, &mut pd_bridge, &mut fatigue, &mut ledger, &mut out, &mut proactive, 1_250, 1_250
-        ).unwrap());
+            3,
+            true,
+            false,
+            &mut surf,
+            &mut live_ep,
+            &mut pd_bridge,
+            &mut fatigue,
+            &mut ledger,
+            &mut out,
+            &mut proactive,
+            1_250,
+            1_250
+        )
+        .unwrap());
         let msgs: Vec<String> = orx.try_iter().filter_map(|c| c.speech().map(str::to_string)).collect();
         assert!(msgs[1].contains("연속 입력"), "{msgs:?}");
         // Explicit voice phrase "결제 진행" confirms slot 3!

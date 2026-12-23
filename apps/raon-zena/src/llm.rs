@@ -268,8 +268,7 @@ impl LlmJob {
     /// Still worth generating and showing: not superseded by a newer question (`epoch`, `0` = unscoped) and not
     /// overtaken by a privacy lock (`privacy`).
     pub fn is_current(&self, ask_epoch: &AtomicU64) -> bool {
-        (self.epoch == 0 || self.epoch == ask_epoch.load(Ordering::Acquire))
-            && !self.privacy.as_ref().is_some_and(PrivacyWatch::moved)
+        (self.epoch == 0 || self.epoch == ask_epoch.load(Ordering::Acquire)) && !self.privacy.as_ref().is_some_and(PrivacyWatch::moved)
     }
 }
 
@@ -304,10 +303,7 @@ pub fn is_hangul_or_ascii(text: &str) -> bool {
             || ('\u{AC00}'..='\u{D7A3}').contains(&c)
             || ('\u{1100}'..='\u{11FF}').contains(&c)
             || ('\u{3130}'..='\u{318F}').contains(&c)
-            || matches!(
-                c,
-                '·' | '—' | '–' | '…' | '₩' | '→' | '←' | '▲' | '▼' | '“' | '”' | '‘' | '’'
-            )
+            || matches!(c, '·' | '—' | '–' | '…' | '₩' | '→' | '←' | '▲' | '▼' | '“' | '”' | '‘' | '’')
     })
 }
 
@@ -368,18 +364,11 @@ pub fn route_track_b2_cascade(
     {
         return TrackB2GateOutcome::BlockedReposition(approach);
     }
-    let step = lv_core::qwen35::select_cascade_step(
-        ambiguous_margin_only,
-        has_tier2_fallback_script(text_hint),
-        needs_crop_escalation,
-    );
+    let step = lv_core::qwen35::select_cascade_step(ambiguous_margin_only, has_tier2_fallback_script(text_hint), needs_crop_escalation);
     let precision = match coord.gpu_lease {
-        lv_router::cross_app_coord::GpuLeaseState::StagePinnedLock { .. } => {
-            lv_core::qwen35::QwenPrecision::Q4Km
-        }
+        lv_router::cross_app_coord::GpuLeaseState::StagePinnedLock { .. } => lv_core::qwen35::QwenPrecision::Q4Km,
         lv_router::cross_app_coord::GpuLeaseState::CoexistSim => {
-            let eff_free =
-                free_vram_bytes.saturating_sub(lv_core::residency::DEFAULT_COEXIST_MARGIN_BYTES);
+            let eff_free = free_vram_bytes.saturating_sub(lv_core::residency::DEFAULT_COEXIST_MARGIN_BYTES);
             lv_core::qwen35::select_heavy4b_precision(dev, eff_free, has_runtime_q8_0)
         }
         lv_router::cross_app_coord::GpuLeaseState::LouisExclusive => {
@@ -409,11 +398,7 @@ impl LlmWorker {
     }
 
     /// A resident backend guarded by a shared `ask_epoch` for instant cancellation.
-    pub fn spawn_with_epoch(
-        backend: Box<dyn LlmBackend>,
-        handler: impl JobHandler,
-        ask_epoch: Arc<AtomicU64>,
-    ) -> Self {
+    pub fn spawn_with_epoch(backend: Box<dyn LlmBackend>, handler: impl JobHandler, ask_epoch: Arc<AtomicU64>) -> Self {
         let name = backend.name().to_string();
         let mut slot = Some(backend);
         Self::start(
@@ -434,13 +419,7 @@ impl LlmWorker {
     }
 
     /// Lazy backend guarded by a shared `ask_epoch`.
-    pub fn spawn_lazy_with_epoch(
-        name: &str,
-        loader: Loader,
-        idle: Duration,
-        handler: impl JobHandler,
-        ask_epoch: Arc<AtomicU64>,
-    ) -> Self {
+    pub fn spawn_lazy_with_epoch(name: &str, loader: Loader, idle: Duration, handler: impl JobHandler, ask_epoch: Arc<AtomicU64>) -> Self {
         Self::start(name.to_string(), Box::new(loader), Some(idle), handler, ask_epoch)
     }
 
@@ -465,7 +444,10 @@ impl LlmWorker {
                                 backend = None;
                                 raon_infer::device::trim_all_opened_gpu_pools();
                                 raon_infer::device::trim_process_working_set();
-                                eprintln!("[llm] {label}: idle for {}s, unloaded (GPU pool + working set trimmed)", idle.as_secs());
+                                eprintln!(
+                                    "[llm] {label}: idle for {}s, unloaded (GPU pool + working set trimmed)",
+                                    idle.as_secs()
+                                );
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
@@ -497,19 +479,16 @@ impl LlmWorker {
                     if !job.is_current(&ask_epoch) {
                         continue;
                     }
-                    let out = backend
-                        .as_mut()
-                        .expect("loaded")
-                        .generate_cancellable(
-                            &job.prompt,
-                            &job.situation,
-                            &mut |d| {
-                                if job.is_current(&ask_epoch) {
-                                    handler.delta(&job, d);
-                                }
-                            },
-                            &|| !job.is_current(&ask_epoch),
-                        );
+                    let out = backend.as_mut().expect("loaded").generate_cancellable(
+                        &job.prompt,
+                        &job.situation,
+                        &mut |d| {
+                            if job.is_current(&ask_epoch) {
+                                handler.delta(&job, d);
+                            }
+                        },
+                        &|| !job.is_current(&ask_epoch),
+                    );
                     if job.is_current(&ask_epoch) {
                         handler.done(job, out);
                     } else {
@@ -628,7 +607,10 @@ mod tests {
         started.recv_timeout(Duration::from_secs(5)).expect("the job starts streaming");
         pe.fetch_add(1, Ordering::AcqRel); // the lock starts mid-stream
         release.send(()).unwrap();
-        assert!(cancelled.recv_timeout(Duration::from_secs(5)).unwrap(), "the backend is told to stop");
+        assert!(
+            cancelled.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "the backend is told to stop"
+        );
         std::thread::sleep(Duration::from_millis(100));
         {
             let l = log.lock().unwrap();
@@ -743,14 +725,8 @@ mod tests {
             select_step1_summary_engine("우측 사다리 지름길 Route A-1"),
             Step1SummaryEngine::Raon1Nano
         );
-        assert_eq!(
-            select_step1_summary_engine("右側の梯子ルート"),
-            Step1SummaryEngine::Qwen35Nano08B
-        );
-        assert_eq!(
-            select_step1_summary_engine("Résumé du parcours"),
-            Step1SummaryEngine::Qwen35Nano08B
-        );
+        assert_eq!(select_step1_summary_engine("右側の梯子ルート"), Step1SummaryEngine::Qwen35Nano08B);
+        assert_eq!(select_step1_summary_engine("Résumé du parcours"), Step1SummaryEngine::Qwen35Nano08B);
     }
 
     #[test]

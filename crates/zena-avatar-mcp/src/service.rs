@@ -278,7 +278,11 @@ impl Worker {
 
     /// The catalog's default `.vrm`, downloaded into the catalog root when it is not there yet.
     fn catalog_vrm(&mut self) -> Result<PathBuf> {
-        let root = self.cfg.catalog.clone().context("no VRM model configured (vrm_path) and no avatar catalog")?;
+        let root = self
+            .cfg
+            .catalog
+            .clone()
+            .context("no VRM model configured (vrm_path) and no avatar catalog")?;
         let entries = crate::catalog::load(&root)?;
         let entry = crate::catalog::default_of(&entries, crate::catalog::Kind::Vrm).context("the avatar catalog has no default .vrm")?;
         if !crate::catalog::is_cached(&root, entry) {
@@ -303,12 +307,13 @@ impl Worker {
         let (None, Some(root)) = (&self.cfg.chibi_kit, self.cfg.catalog.clone()) else {
             return;
         };
-        let picked = crate::catalog::load(&root).and_then(|entries| {
-            match crate::catalog::default_of(&entries, crate::catalog::Kind::ChibiKit) {
-                Some(e) if !e.files.is_empty() => crate::catalog::fetch(&root, e, &mut |_, _, _| {}).map(Some),
-                _ => Ok(None),
-            }
-        });
+        let picked =
+            crate::catalog::load(&root).and_then(
+                |entries| match crate::catalog::default_of(&entries, crate::catalog::Kind::ChibiKit) {
+                    Some(e) if !e.files.is_empty() => crate::catalog::fetch(&root, e, &mut |_, _, _| {}).map(Some),
+                    _ => Ok(None),
+                },
+            );
         match picked {
             Ok(Some(dir)) => self.cfg.chibi_kit = Some(dir),
             Ok(None) => {}
@@ -322,7 +327,11 @@ impl Worker {
             None => String::new(),
             Some(dir) => {
                 let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let clean: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+                let clean: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect();
                 format!("_{}", if clean.is_empty() { "kit".into() } else { clean })
             }
         }
@@ -598,7 +607,11 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut body), image::ImageFormat::Png)
             .unwrap();
         let kit = br#"{"size": [160, 160], "layers": {"body": {"default": {"png": "body.png", "offset": [0, 0]}}}}"#.to_vec();
-        let base = serve_files(vec![("/model.vrm", model.clone()), ("/kit.json", kit.clone()), ("/body.png", body.clone())]);
+        let base = serve_files(vec![
+            ("/model.vrm", model.clone()),
+            ("/kit.json", kit.clone()),
+            ("/body.png", body.clone()),
+        ]);
         let sha = |b: &[u8]| -> String {
             use premium_discount_manifest::{Digest, Sha256};
             Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
@@ -643,7 +656,10 @@ mod tests {
         svc.request(AssetRequest::Body(AvatarTrack::Subculture3d));
         svc.request(AssetRequest::Body(AvatarTrack::Subculture2d));
         let a = rx.recv_timeout(Duration::from_secs(60)).unwrap().expect("3D body from the catalog");
-        let b = rx.recv_timeout(Duration::from_secs(60)).unwrap().expect("2D body from the catalog kit");
+        let b = rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .expect("2D body from the catalog kit");
         assert_eq!(a.path, crate::catalog::entry_dir(&dir, "test-model").join("model.vrm"));
         assert_eq!(std::fs::read(&a.path).unwrap(), model);
         assert!(b.path.ends_with("body_2d_test-kit.png"), "{:?}", b.path);
