@@ -287,8 +287,8 @@ pub fn fetch(root: &Path, e: &Entry, progress: Progress<'_>) -> Result<PathBuf> 
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let part = part_path(&dest);
-        let result = download(&agent, f, &part, progress)
-            .and_then(|()| promote(&part, &dest, f.size, &f.sha256).map_err(anyhow::Error::from));
+        let result =
+            download(&agent, f, &part, progress).and_then(|()| promote(&part, &dest, f.size, &f.sha256).map_err(anyhow::Error::from));
         if let Err(err) = result {
             let _ = std::fs::remove_file(&part);
             return Err(err.context(format!("{} ({})", f.path, f.url)));
@@ -471,7 +471,9 @@ mod tests {
     #[test]
     #[ignore = "network: downloads ~27 MB"]
     fn builtin_models_download_and_parse() {
-        let root = std::env::var_os("ZENA_CATALOG_TEST_ROOT").map(PathBuf::from).unwrap_or_else(|| temp("real"));
+        let root = std::env::var_os("ZENA_CATALOG_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| temp("real"));
         for e in builtin().iter().filter(|e| e.kind == Kind::Vrm) {
             let path = fetch(&root, e, &mut |_, _, _| {}).unwrap();
             let bytes = std::fs::read(&path).unwrap();

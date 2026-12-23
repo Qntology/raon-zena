@@ -25,21 +25,19 @@ use winit::event::{ElementState, Ime, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId, WindowLevel};
-use zena_core::avatar::{
-    live2d_gaze_params, live2d_mouth, look_at_event, AvatarPlacement, LookAt, Viseme,
-};
+use zena_core::avatar::{live2d_gaze_params, live2d_mouth, look_at_event, AvatarPlacement, LookAt, Viseme};
 use zena_core::cues::{peripheral_visual_arc, EdgeVisualArc};
 use zena_core::geometry::{BBox, Polar, ScreenGeometry};
 use zena_core::ingress_guard::zeroize_string;
 use zena_core::nav_target::NavTargetProjector;
 use zena_core::reaction::ReactionLevel;
 use zena_core::tools::{
-    AssetAction, AvatarPart, AvatarTrack, BodyMotion, CharacterEmote, EmotionState, SystemCommand,
-    WindowLayerMode, ZenaAssetArgs, ZenaAvatarArgs,
+    AssetAction, AvatarPart, AvatarTrack, BodyMotion, CharacterEmote, EmotionState, SystemCommand, WindowLayerMode, ZenaAssetArgs,
+    ZenaAvatarArgs,
 };
 use zena_core::window::{
-    apply_command, Hotkey, LayerFlags, PrivacyAction, PrivacyEtiquette, ShutdownPhase,
-    WindowEffect, WindowState, HOVER_ALPHA, VIEWPORT_H, VIEWPORT_W,
+    apply_command, Hotkey, LayerFlags, PrivacyAction, PrivacyEtiquette, ShutdownPhase, WindowEffect, WindowState, HOVER_ALPHA, VIEWPORT_H,
+    VIEWPORT_W,
 };
 use zena_verdict::UserPin;
 
@@ -64,12 +62,7 @@ impl std::fmt::Debug for Loaded {
             Loaded::Part { part, .. } => write!(f, "Part({part:?})"),
             Loaded::Body2d { w, h, .. } => write!(f, "Body2d({w}x{h})"),
             Loaded::BodyMesh { track, mesh, vrm } => {
-                write!(
-                    f,
-                    "BodyMesh({track:?}, {} vertices, vrm {})",
-                    mesh.positions.len(),
-                    vrm.is_some()
-                )
+                write!(f, "BodyMesh({track:?}, {} vertices, vrm {})", mesh.positions.len(), vrm.is_some())
             }
         }
     }
@@ -156,11 +149,7 @@ const BUBBLE_HOLD_MS: u64 = 2500;
 const EMOTE_FADE_S: f32 = 0.45;
 
 impl Overlay {
-    pub fn new(
-        capture_running: Arc<AtomicBool>,
-        screen: ScreenGeometry,
-        utterances: Sender<String>,
-    ) -> Self {
+    pub fn new(capture_running: Arc<AtomicBool>, screen: ScreenGeometry, utterances: Sender<String>) -> Self {
         let now = Instant::now();
         Self {
             window: None,
@@ -208,11 +197,7 @@ impl Overlay {
         }
     }
 
-    pub fn with_pipeline_links(
-        mut self,
-        actions: Sender<OverlayAction>,
-        ask_epoch: Arc<AtomicU64>,
-    ) -> Self {
+    pub fn with_pipeline_links(mut self, actions: Sender<OverlayAction>, ask_epoch: Arc<AtomicU64>) -> Self {
         self.actions = Some(actions);
         self.ask_epoch = ask_epoch;
         self
@@ -220,17 +205,11 @@ impl Overlay {
 
     /// The asset service (track bodies, emote stamps and props, accessories) and the body track to start with.
     pub fn with_assets(mut self, assets: Assets, track: AvatarTrack) -> Self {
-        let mut first: Vec<Missing> = CharacterEmote::ALL
-            .iter()
-            .map(|e| Missing::Stamp(*e))
-            .collect();
+        let mut first: Vec<Missing> = CharacterEmote::ALL.iter().map(|e| Missing::Stamp(*e)).collect();
         first.extend(
             CharacterEmote::ALL
                 .iter()
-                .filter(|e| {
-                    e.form() == zena_core::tools::EmoteForm::Prop
-                        && **e != CharacterEmote::ThreatArrow3d
-                })
+                .filter(|e| e.form() == zena_core::tools::EmoteForm::Prop && **e != CharacterEmote::ThreatArrow3d)
                 .map(|e| Missing::Prop(*e, 0)),
         );
         if track != AvatarTrack::Procedural {
@@ -343,13 +322,7 @@ impl Overlay {
     }
 
     /// A whole reaction: replaces what Zena was saying.
-    fn act(
-        &mut self,
-        args: &ZenaAvatarArgs,
-        level: ReactionLevel,
-        visemes: Vec<(u32, Viseme)>,
-        speech_ms: u32,
-    ) {
+    fn act(&mut self, args: &ZenaAvatarArgs, level: ReactionLevel, visemes: Vec<(u32, Viseme)>, speech_ms: u32) {
         self.anim.level = level;
         self.anim.visemes = visemes;
         self.anim.speech_ms = speech_ms;
@@ -379,17 +352,10 @@ impl Overlay {
         eprintln!("[zena:{level:?}] {text}");
         if self.speaking() {
             let off = self.anim.speech_ms;
-            if self
-                .anim
-                .visemes
-                .last()
-                .is_some_and(|(t, v)| *v == Viseme::Rest && *t >= off)
-            {
+            if self.anim.visemes.last().is_some_and(|(t, v)| *v == Viseme::Rest && *t >= off) {
                 self.anim.visemes.pop();
             }
-            self.anim
-                .visemes
-                .extend(visemes.into_iter().map(|(t, v)| (t + off, v)));
+            self.anim.visemes.extend(visemes.into_iter().map(|(t, v)| (t + off, v)));
             self.anim.speech_ms += ms;
         } else {
             self.anim.speech_start = Instant::now();
@@ -453,12 +419,7 @@ impl Overlay {
                             ..Default::default()
                         };
                         let ms = 1800;
-                        self.act(
-                            &bye,
-                            ReactionLevel::Lv3Coaching,
-                            zena_core::avatar::viseme_timeline(line, ms),
-                            ms,
-                        );
+                        self.act(&bye, ReactionLevel::Lv3Coaching, zena_core::avatar::viseme_timeline(line, ms), ms);
                     }
                 }
                 WindowEffect::ApplyStyle => self.platform_style(),
@@ -469,11 +430,7 @@ impl Overlay {
                     }
                     #[cfg(not(windows))]
                     if let Some(w) = &self.window {
-                        w.set_window_level(if on {
-                            WindowLevel::AlwaysOnTop
-                        } else {
-                            WindowLevel::Normal
-                        });
+                        w.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
                     }
                 }
                 WindowEffect::Show(v) => {
@@ -513,9 +470,7 @@ impl Overlay {
                 overlay: overlay_box,
                 place,
             };
-            let win_box = ov
-                .window_rect_px
-                .map(|r| BBox::new(r[0], r[1], r[2], r[3]));
+            let win_box = ov.window_rect_px.map(|r| BBox::new(r[0], r[1], r[2], r[3]));
             for b in &ov.badges {
                 let rel = BBox::new(b.rect.x, b.rect.y, b.rect.x + b.rect.w, b.rect.y + b.rect.h);
                 let pt = proj.project(b.number, win_box, rel);
@@ -606,11 +561,7 @@ impl Overlay {
     }
 
     fn handle_click(&mut self, x: f32, y: f32) {
-        let layout = self
-            .gfx
-            .as_ref()
-            .map(|g| g.scene.layout().clone())
-            .unwrap_or_default();
+        let layout = self.gfx.as_ref().map(|g| g.scene.layout().clone()).unwrap_or_default();
 
         // 1. Stage 2 drawer [▲] / [▼] buttons (highest priority while drawer is open).
         if self.drawer_open {
@@ -633,10 +584,7 @@ impl Overlay {
         }
 
         // 2. Stage 1 unseen rejection chip -> open drawer + acknowledge rejections (E-16).
-        if layout
-            .rejection_rect
-            .is_some_and(|r| OverlayLayout::hit_rect(r, x, y))
-        {
+        if layout.rejection_rect.is_some_and(|r| OverlayLayout::hit_rect(r, x, y)) {
             self.drawer_open = true;
             self.send_action(OverlayAction::AckRejections);
             self.send_action(OverlayAction::RefreshDrawer);
@@ -645,10 +593,7 @@ impl Overlay {
         }
 
         // 3. Stage 0 status pill -> toggle Stage 2 drawer.
-        if layout
-            .pill_rect
-            .is_some_and(|r| OverlayLayout::hit_rect(r, x, y))
-        {
+        if layout.pill_rect.is_some_and(|r| OverlayLayout::hit_rect(r, x, y)) {
             self.toggle_drawer();
             return;
         }
@@ -669,20 +614,13 @@ impl Overlay {
         #[cfg(windows)]
         {
             let (cx, cy) = crate::win32::cursor_pos_px()?;
-            let win = premium_discount_window::exclude_self(
-                premium_discount_window::window_at(cx, cy),
-            )?;
+            let win = premium_discount_window::exclude_self(premium_discount_window::window_at(cx, cy))?;
             let cc = win
                 .app_uri()
                 .as_deref()
                 .and_then(|u| envelope::normalize_cc(u).ok())
                 .map(|c| c.cc)
-                .unwrap_or_else(|| {
-                    win.exe_name
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                });
+                .unwrap_or_else(|| win.exe_name.as_deref().unwrap_or_default().to_ascii_lowercase());
             (!cc.is_empty()).then_some(cc)
         }
         #[cfg(not(windows))]
@@ -825,11 +763,7 @@ impl Overlay {
     fn emote_show(&self) -> Option<EmoteShow> {
         let (e, since) = self.anim.emote?;
         let now = Instant::now();
-        let left = self
-            .anim
-            .expression_until
-            .saturating_duration_since(now)
-            .as_secs_f32();
+        let left = self.anim.expression_until.saturating_duration_since(now).as_secs_f32();
         let fade = (left / EMOTE_FADE_S).clamp(0.0, 1.0);
         if fade <= 0.0 {
             return None;
@@ -856,8 +790,7 @@ impl Overlay {
         if self.bubble.text.is_empty() {
             return 0.0;
         }
-        let end = self.anim.speech_start
-            + Duration::from_millis(self.anim.speech_ms as u64 + BUBBLE_HOLD_MS);
+        let end = self.anim.speech_start + Duration::from_millis(self.anim.speech_ms as u64 + BUBBLE_HOLD_MS);
         let left = end.saturating_duration_since(Instant::now()).as_secs_f32();
         (left / 0.5).clamp(0.0, 1.0)
     }
@@ -875,14 +808,8 @@ impl Overlay {
                 };
                 Some((msg.into(), [0.95, 0.36, 0.38, 1.0]))
             }
-            Some("queued") => Some((
-                format!("● 대기 {}건", self.sync_view.queued_count.max(1)),
-                [0.95, 0.78, 0.28, 1.0],
-            )),
-            Some("pending") => Some((
-                format!("● 검토 {}건", self.sync_view.pending_count.max(1)),
-                [0.45, 0.72, 0.98, 1.0],
-            )),
+            Some("queued") => Some((format!("● 대기 {}건", self.sync_view.queued_count.max(1)), [0.95, 0.78, 0.28, 1.0])),
+            Some("pending") => Some((format!("● 검토 {}건", self.sync_view.pending_count.max(1)), [0.45, 0.72, 0.98, 1.0])),
             Some("stored") => Some(("● 동기화 완료 · 서랍".into(), [0.28, 0.85, 0.56, 1.0])),
             _ if !self.sync_view.drawer_items.is_empty() || self.drawer_open => {
                 Some(("● 기록 서랍 (Ctrl+Shift+D)".into(), [0.62, 0.48, 0.96, 1.0]))
@@ -905,11 +832,7 @@ impl Overlay {
     }
 
     fn render(&mut self) {
-        let Some((w, h)) = self
-            .gfx
-            .as_ref()
-            .map(|g| (g.config.width, g.config.height))
-        else {
+        let Some((w, h)) = self.gfx.as_ref().map(|g| (g.config.width, g.config.height)) else {
             return;
         };
         for asset in std::mem::take(&mut self.pending) {
@@ -931,8 +854,7 @@ impl Overlay {
             .drop_target_cc
             .as_ref()
             .map(|cc| format!("드롭 메모 대상: {cc} (Enter 저장 · Esc 취소)"));
-        let drawer_slice = (self.drawer_open && !self.privacy.is_locked())
-            .then_some(self.sync_view.drawer_items.as_slice());
+        let drawer_slice = (self.drawer_open && !self.privacy.is_locked()).then_some(self.sync_view.drawer_items.as_slice());
         let badges_slice = if self.privacy.is_locked() {
             &[][..]
         } else {
@@ -974,16 +896,11 @@ impl Overlay {
                 return;
             }
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = g
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("zena"),
-            });
-        g.scene
-            .render(&g.device, &g.queue, &mut enc, &view, &g.depth, &stage);
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("zena") });
+        g.scene.render(&g.device, &g.queue, &mut enc, &view, &g.depth, &stage);
         g.queue.submit([enc.finish()]);
         g.queue.present(frame);
     }
@@ -994,8 +911,7 @@ impl Overlay {
         #[cfg(windows)]
         {
             desc.backends = wgpu::Backends::DX12;
-            desc.backend_options.dx12.presentation_system =
-                wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
         let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window.clone())?;
@@ -1015,13 +931,10 @@ impl Overlay {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| anyhow::anyhow!("surface unsupported"))?;
         let caps = surface.get_capabilities(&adapter);
-        config.alpha_mode = [
-            wgpu::CompositeAlphaMode::PreMultiplied,
-            wgpu::CompositeAlphaMode::PostMultiplied,
-        ]
-        .into_iter()
-        .find(|m| caps.alpha_modes.contains(m))
-        .unwrap_or(caps.alpha_modes[0]);
+        config.alpha_mode = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied]
+            .into_iter()
+            .find(|m| caps.alpha_modes.contains(m))
+            .unwrap_or(caps.alpha_modes[0]);
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&device, &config);
         eprintln!(
@@ -1065,8 +978,7 @@ impl Overlay {
                             if let Some((badge, dispatch)) = self.nav_badges.dispatch_for(num) {
                                 self.send_action(OverlayAction::BadgePicked {
                                     number: badge.number,
-                                    commit_guarded: dispatch
-                                        == zena_core::brief::SlotDispatch::FocusOnly,
+                                    commit_guarded: dispatch == zena_core::brief::SlotDispatch::FocusOnly,
                                 });
                             }
                         }
@@ -1242,11 +1154,7 @@ impl ApplicationHandler<UserEvent> for Overlay {
                 if !self.privacy.is_locked() {
                     let text = std::fs::read_to_string(&path)
                         .map(|s| s.chars().take(1024).collect::<String>())
-                        .unwrap_or_else(|_| {
-                            path.file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default()
-                        });
+                        .unwrap_or_else(|_| path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
                     if !text.trim().is_empty() {
                         let cc = self.detect_drop_target_cc().unwrap_or_default();
                         self.send_action(OverlayAction::DropNote { cc, to: None, text });
@@ -1297,10 +1205,7 @@ impl ApplicationHandler<UserEvent> for Overlay {
         } else {
             self.anim.level.min(ReactionLevel::Lv2Cached)
         };
-        match self
-            .privacy
-            .frame_interval(level, self.speaking(), self.state.visible)
-        {
+        match self.privacy.frame_interval(level, self.speaking(), self.state.visible) {
             Some(dt) => {
                 el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + dt));
                 if let Some(w) = &self.window {
@@ -1310,9 +1215,7 @@ impl ApplicationHandler<UserEvent> for Overlay {
             None => el.set_control_flow(ControlFlow::Wait),
         }
         if self.shutdown != ShutdownPhase::Running {
-            el.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
+            el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
         }
         if !animating && !self.speaking() {
             self.anim.level = ReactionLevel::Lv1Silent;

@@ -657,7 +657,10 @@ mod tests {
     #[test]
     fn claims_see_through_full_width_resident_numbers() {
         // The ingress_guard fixture "900101-1234567", in full-width form.
-        let fw: String = "900101-1234567".chars().map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap()).collect();
+        let fw: String = "900101-1234567"
+            .chars()
+            .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap())
+            .collect();
         let s = scrub_claim_for_prompt(&(fw + " 데미지 2500"));
         assert!(!s.chars().any(|c| ('\u{FF10}'..='\u{FF19}').contains(&c)), "{s}");
         assert!(s.contains("2500"), "{s}");

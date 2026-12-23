@@ -91,8 +91,7 @@ impl TeamReflexClient {
             .as_deref()
             .ok_or_else(|| "missing team reflex signature".to_string())?;
         let signature = hex::decode(signature).map_err(|_| "invalid signature hex")?;
-        let mut mac =
-            HmacSha256::new_from_slice(&self.signing_key).expect("HMAC accepts any key");
+        let mut mac = HmacSha256::new_from_slice(&self.signing_key).expect("HMAC accepts any key");
         mac.update(&header.signing_material());
         mac.verify_slice(&signature)
             .map_err(|_| "team reflex signature verification failed")?;
@@ -101,13 +100,8 @@ impl TeamReflexClient {
                 return Err("team reflex generation is not monotonic".into());
             }
         }
-        if let Some(previous) = self
-            .history
-            .get(&header.lineage_id)
-            .and_then(|packages| packages.last())
-        {
-            self.compiler
-                .revoke(&previous.cc, &previous.screen_key, previous.anchor.as_deref());
+        if let Some(previous) = self.history.get(&header.lineage_id).and_then(|packages| packages.last()) {
+            self.compiler.revoke(&previous.cc, &previous.screen_key, previous.anchor.as_deref());
         }
         self.compiler.install_team_template(ReflexTemplate {
             cc: package.cc.clone(),
@@ -119,18 +113,14 @@ impl TeamReflexClient {
             distilled: true,
         });
         let generation = header.generation;
-        self.history
-            .entry(header.lineage_id.clone())
-            .or_default()
-            .push(package);
+        self.history.entry(header.lineage_id.clone()).or_default().push(package);
         Ok(generation)
     }
 
     pub fn rollback(&mut self, lineage_id: &str) -> Option<u64> {
         let packages = self.history.get_mut(lineage_id)?;
         let current = packages.pop()?;
-        self.compiler
-            .revoke(&current.cc, &current.screen_key, current.anchor.as_deref());
+        self.compiler.revoke(&current.cc, &current.screen_key, current.anchor.as_deref());
         if let Some(previous) = packages.last() {
             self.compiler.install_team_template(ReflexTemplate {
                 cc: previous.cc.clone(),
@@ -165,9 +155,10 @@ pub fn reflex_line_is_clean(line: &str) -> bool {
         }
     }
     // 이메일 PII.
-    if lower.split_whitespace().any(|w| {
-        w.contains('@') && w.split('@').nth(1).is_some_and(|d| d.contains('.'))
-    }) {
+    if lower
+        .split_whitespace()
+        .any(|w| w.contains('@') && w.split('@').nth(1).is_some_and(|d| d.contains('.')))
+    {
         return false;
     }
     // 전화번호 PII (9자리 이상 연속 숫자).
@@ -183,9 +174,7 @@ pub fn reflex_line_is_clean(line: &str) -> bool {
         }
     }
     // 정답 슬롯 직접 유출 ("정답 N번" / "answer slot N").
-    if (lower.contains("정답") || lower.contains("answer"))
-        && line.chars().any(|c| c.is_ascii_digit())
-    {
+    if (lower.contains("정답") || lower.contains("answer")) && line.chars().any(|c| c.is_ascii_digit()) {
         return false;
     }
     true
@@ -206,20 +195,17 @@ pub fn team_reflex_ess(accepts: &[premium_discount_schema::AnonymousAcceptance],
         return 0.0;
     }
     let counts = vec![1u32; m];
-    let identity: Vec<Vec<f64>> = (0..m)
-        .map(|i| (0..m).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
-        .collect();
-    let corr_use = if corr.len() == m && corr.iter().all(|r| r.len() == m) { corr } else { &identity };
+    let identity: Vec<Vec<f64>> = (0..m).map(|i| (0..m).map(|j| if i == j { 1.0 } else { 0.0 }).collect()).collect();
+    let corr_use = if corr.len() == m && corr.iter().all(|r| r.len() == m) {
+        corr
+    } else {
+        &identity
+    };
     premium_discount_sds::ising_saturated_ess(&counts, corr_use, premium_discount_sds::ISING_LAMBDA)
 }
 
 /// 팀 반사 승격 게이트 (CN3-07). 코디네이터의 quorum/canary 위에 ESS·K-OPSD·스크럽을 더한다.
-pub fn promotion_gate_ok(
-    candidate: &premium_discount_schema::ReflexCandidate,
-    ess: f64,
-    k_opsd_verified: bool,
-    line: &str,
-) -> bool {
+pub fn promotion_gate_ok(candidate: &premium_discount_schema::ReflexCandidate, ess: f64, k_opsd_verified: bool, line: &str) -> bool {
     candidate.independent_accepts() >= TEAM_REFLEX_MIN_SESSIONS
         && ess >= TEAM_REFLEX_MIN_ESS
         && k_opsd_verified
@@ -255,9 +241,7 @@ impl TeamReflexRejectionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use premium_discount_schema::{
-        AnonymousAcceptance, ArtifactHeader, ArtifactKind, N2sfGrade, ReflexCandidate, TeamScope,
-    };
+    use premium_discount_schema::{AnonymousAcceptance, ArtifactHeader, ArtifactKind, N2sfGrade, ReflexCandidate, TeamScope};
     use premium_discount_team::{CoordinatorConfig, TeamCoordinator};
 
     fn scope() -> TeamScope {
@@ -271,8 +255,7 @@ mod tests {
     }
 
     fn package(generation: u64, line: &str) -> TeamReflexPackage {
-        let mut coordinator =
-            TeamCoordinator::new(scope(), CoordinatorConfig::default(), [3u8; 32], 2.0).unwrap();
+        let mut coordinator = TeamCoordinator::new(scope(), CoordinatorConfig::default(), [3u8; 32], 2.0).unwrap();
         let mut package = TeamReflexPackage {
             deployment: ReflexDeployment {
                 header: ArtifactHeader {
@@ -353,15 +336,9 @@ mod tests {
         client.apply_package(package(1, "dodge")).unwrap();
         client.apply_package(package(2, "parry")).unwrap();
         assert_eq!(client.current_generation("lineage-a"), Some(2));
-        assert_eq!(
-            client.lookup("app://game", "boss", Some("phase-2")).unwrap().line,
-            "parry"
-        );
+        assert_eq!(client.lookup("app://game", "boss", Some("phase-2")).unwrap().line, "parry");
         assert_eq!(client.rollback("lineage-a"), Some(1));
-        assert_eq!(
-            client.lookup("app://game", "boss", Some("phase-2")).unwrap().line,
-            "dodge"
-        );
+        assert_eq!(client.lookup("app://game", "boss", Some("phase-2")).unwrap().line, "dodge");
     }
 
     fn gate_candidate(sessions: usize) -> ReflexCandidate {
@@ -377,7 +354,11 @@ mod tests {
                 payload_sha256: "cd".repeat(32),
             },
             accepts: (0..sessions)
-                .map(|i| AnonymousAcceptance { epoch: 5, token_hash: format!("t{i}"), accepted_at_ms: i as u64 })
+                .map(|i| AnonymousAcceptance {
+                    epoch: 5,
+                    token_hash: format!("t{i}"),
+                    accepted_at_ms: i as u64,
+                })
                 .collect(),
             condition_disjoint_ok: true,
             polarity_conflicts: 0,
@@ -394,7 +375,13 @@ mod tests {
     fn team_reflex_gate_blocks_single_session_and_promotes_independent_three() {
         // 단일 세션 5회 반복 → 독립 1 < 3.
         let mut single = gate_candidate(1);
-        single.accepts = (0..5).map(|i| AnonymousAcceptance { epoch: 5, token_hash: "same".into(), accepted_at_ms: i }).collect();
+        single.accepts = (0..5)
+            .map(|i| AnonymousAcceptance {
+                epoch: 5,
+                token_hash: "same".into(),
+                accepted_at_ms: i,
+            })
+            .collect();
         let ess_single = team_reflex_ess(&single.accepts, &corr(1, 0.0));
         assert!(!promotion_gate_ok(&single, ess_single, true, "dodge"), "단일 오염 세션 전파 차단");
 
@@ -460,20 +447,8 @@ mod tests {
         assert!(compiler.lookup("app://game", "boss", Some("phase-2")).is_some());
 
         let mut tracker = TeamReflexRejectionTracker::new();
-        assert!(!compiler.revoke_team_template_on_rejection(
-            &mut tracker,
-            "lineage-a",
-            "app://game",
-            "boss",
-            Some("phase-2"),
-        ));
-        assert!(compiler.revoke_team_template_on_rejection(
-            &mut tracker,
-            "lineage-a",
-            "app://game",
-            "boss",
-            Some("phase-2"),
-        ));
+        assert!(!compiler.revoke_team_template_on_rejection(&mut tracker, "lineage-a", "app://game", "boss", Some("phase-2"),));
+        assert!(compiler.revoke_team_template_on_rejection(&mut tracker, "lineage-a", "app://game", "boss", Some("phase-2"),));
         assert!(compiler.lookup("app://game", "boss", Some("phase-2")).is_none());
     }
 }

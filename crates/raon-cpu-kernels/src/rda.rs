@@ -126,9 +126,7 @@ pub fn rda_host_scan_f32(
     let avx2 = {
         #[cfg(target_arch = "x86_64")]
         {
-            !crate::is_force_scalar()
-                && std::is_x86_feature_detected!("avx2")
-                && std::is_x86_feature_detected!("fma")
+            !crate::is_force_scalar() && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -231,16 +229,8 @@ mod tests {
         rda_host_scan_f32(&q, &k, &v, &la, &beta, &mut s_ref, t, h, d, &mut out_ref);
         crate::set_force_scalar(false);
 
-        let max_o = out_simd
-            .iter()
-            .zip(&out_ref)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let max_s = s_simd
-            .iter()
-            .zip(&s_ref)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let max_o = out_simd.iter().zip(&out_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_s = s_simd.iter().zip(&s_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_o < 1e-4, "RDA out max diff {max_o}");
         assert!(max_s < 1e-4, "RDA state max diff {max_s}");
     }

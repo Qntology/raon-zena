@@ -9,7 +9,7 @@ license.workspace = true
 # Screen geometry (BBox, Polar, flow) is premium-discount-sds's model-free `geometry`
 premium-discount-sds.workspace = true
 premium-discount-schema.workspace = true
-premium-discount-team = { path = "../../../premium-discount/crates/premium-discount-team" }
+premium-discount-team.workspace = true
 lv-sds.workspace = true
 lv-avatar.workspace = true
 # 발화 병합(SpeechCoalescer): premium-discount-nav 의 순수 상태 기계

@@ -5,9 +5,7 @@
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use zena_core::window::Hotkey;
 
@@ -48,15 +46,7 @@ pub fn apply_style_ex(hwnd: HWND, ex_style: u32, topmost: bool) {
 pub fn set_topmost(hwnd: HWND, on: bool) {
     unsafe {
         let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(after),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -145,19 +135,9 @@ pub fn announce_live_region(hwnd: HWND, text: &str) {
 pub fn spawn_hotkeys(send: impl Fn(HotkeyEvent) + Send + 'static) {
     std::thread::spawn(move || unsafe {
         for (i, h) in Hotkey::ALL.iter().enumerate() {
-            let _ = RegisterHotKey(
-                None,
-                i as i32 + 1,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                h.vk(),
-            );
+            let _ = RegisterHotKey(None, i as i32 + 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, h.vk());
         }
-        let _ = RegisterHotKey(
-            None,
-            HOTKEY_DRAWER_ID,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            b'D' as u32,
-        );
+        let _ = RegisterHotKey(None, HOTKEY_DRAWER_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, b'D' as u32);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY {

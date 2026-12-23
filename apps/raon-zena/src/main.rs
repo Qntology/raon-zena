@@ -251,11 +251,7 @@ fn main() -> Result<()> {
     }
     // Report residency of pre-quantized GGUFs, then immediately drop the temporary mmap handles
     // so idle LLM unloads actually release file pages.
-    for p in [a.model.as_ref(), a.vision.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter(|p| p.is_file())
-    {
+    for p in [a.model.as_ref(), a.vision.as_ref()].into_iter().flatten().filter(|p| p.is_file()) {
         let _ = open_model(p)?;
     }
 
@@ -351,22 +347,17 @@ fn main() -> Result<()> {
         watcher::spawn(cfg, frame_rx, anchor_rx, obs_tx, privacy_epoch.clone());
     }
     let (lex_tx, lex_rx) = mpsc::channel();
-    let learn_tx = a
-        .lexicon_db
-        .clone()
-        .map(|db| {
-            let reanchor = a.screen.as_deref().and_then(|m| lexicon::Reanchor::find(m, a.screen_tokenizer.as_deref()));
-            lexicon::spawn_service(db, Duration::from_secs(3), 3, lex_tx, screen_on.then_some(anchor_tx), reanchor)
-        });
+    let learn_tx = a.lexicon_db.clone().map(|db| {
+        let reanchor = a
+            .screen
+            .as_deref()
+            .and_then(|m| lexicon::Reanchor::find(m, a.screen_tokenizer.as_deref()));
+        lexicon::spawn_service(db, Duration::from_secs(3), 3, lex_tx, screen_on.then_some(anchor_tx), reanchor)
+    });
 
     // Lv3 backend: guarded by `ask_epoch` (CR-06 / PS-12) and updates `spoken_lock` while streaming (CN-12).
     let (reply_tx, reply_rx) = mpsc::channel::<pipeline::Reply>();
-    let on_done = pipeline::StreamToAvatar::with_guards(
-        ctx.clone(),
-        Some(reply_tx),
-        ask_epoch.clone(),
-        spoken_lock.clone(),
-    );
+    let on_done = pipeline::StreamToAvatar::with_guards(ctx.clone(), Some(reply_tx), ask_epoch.clone(), spoken_lock.clone());
     let worker = match &a.model {
         Some(model) => {
             let tok = a.tokenizer.clone().unwrap_or_else(|| {
@@ -398,13 +389,7 @@ fn main() -> Result<()> {
             if a.llm_idle == 0 {
                 llm::LlmWorker::spawn_with_epoch(loader()?, on_done, ask_epoch.clone())
             } else {
-                llm::LlmWorker::spawn_lazy_with_epoch(
-                    "raon-1-nano",
-                    loader,
-                    Duration::from_secs(a.llm_idle),
-                    on_done,
-                    ask_epoch.clone(),
-                )
+                llm::LlmWorker::spawn_lazy_with_epoch("raon-1-nano", loader, Duration::from_secs(a.llm_idle), on_done, ask_epoch.clone())
             }
         }
         None => llm::LlmWorker::spawn_with_epoch(Box::new(llm::TemplateBackend), on_done, ask_epoch.clone()),

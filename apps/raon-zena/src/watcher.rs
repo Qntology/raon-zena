@@ -10,8 +10,8 @@
 use raon_vision::naflex::{patchify_frame_with, redact_rgb_for_naflex};
 use raon_vision::thumb::{LumaThumb, WakeRule};
 use raon_vision::{
-    Acceptance, AnchorBank, EpochWatch, LexiconAnchors, PassGuard, PerforationPolicy,
-    RollingPrivacyFrameRing, ScreenConfig, ScreenEncoder, WeightFormat, PRIVACY_RING_WINDOW_MS,
+    Acceptance, AnchorBank, EpochWatch, LexiconAnchors, PassGuard, PerforationPolicy, RollingPrivacyFrameRing, ScreenConfig, ScreenEncoder,
+    WeightFormat, PRIVACY_RING_WINDOW_MS,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -158,9 +158,7 @@ pub fn spawn(
                 Err(e) => return eprintln!("[screen] no device: {e:#}"),
             };
             let gpu = !dev.is_cpu();
-            let format = cfg
-                .format
-                .unwrap_or(if gpu { WeightFormat::F16 } else { WeightFormat::F32 });
+            let format = cfg.format.unwrap_or(if gpu { WeightFormat::F16 } else { WeightFormat::F32 });
             let mut screen = cfg.screen;
             if gpu && cfg.perforate_on_cpu_only {
                 screen.perforation = PerforationPolicy::Off;
@@ -168,12 +166,7 @@ pub fn spawn(
             let t = Instant::now();
             let (tower, scale, bias) = match raon_vision::load_vision(&cfg.model, &dev, format) {
                 Ok(x) => x,
-                Err(e) => {
-                    return eprintln!(
-                        "[screen] vision tower not loaded ({}): {e:#}",
-                        cfg.model.display()
-                    )
-                }
+                Err(e) => return eprintln!("[screen] vision tower not loaded ({}): {e:#}", cfg.model.display()),
             };
             eprintln!(
                 "[screen] Raon-VisionEncoder vision tower ({format:?}) on {} in {:.1}s; {} patches, {} pass",
@@ -256,24 +249,14 @@ pub fn spawn(
                     )
                 };
                 let mut thumb = LumaThumb::from_rgb(&frame.rgb, frame.w, frame.h);
-                let luma_snapshot: Vec<u8> = thumb
-                    .values()
-                    .iter()
-                    .map(|v| v.clamp(0.0, 255.0).round() as u8)
-                    .collect();
+                let luma_snapshot: Vec<u8> = thumb.values().iter().map(|v| v.clamp(0.0, 255.0).round() as u8).collect();
                 privacy_ring.push_frame(ring_t0.elapsed().as_millis() as u64, luma_snapshot);
                 if !cfg.wake_rule.check(last_thumb.as_ref(), &thumb).wakes() {
                     thumb.wipe();
                     continue;
                 }
                 let captured_epoch = frame.captured_epoch;
-                let mut grid = patchify_frame_with(
-                    &frame.rgb,
-                    frame.w,
-                    frame.h,
-                    enc.cfg.max_patches,
-                    &preprocess,
-                );
+                let mut grid = patchify_frame_with(&frame.rgb, frame.w, frame.h, enc.cfg.max_patches, &preprocess);
                 drop(frame);
                 let guard = PassGuard {
                     epoch: Some(EpochWatch::new(&privacy_epoch, captured_epoch)),
@@ -308,14 +291,9 @@ pub fn spawn(
                     VisionKind::Event => cfg.accept.event,
                     VisionKind::Privacy => cfg.accept.privacy,
                 };
-                let Some((eff_cos, eff_score)) = gate_redacted_observation(
-                    top.kind,
-                    top.cos,
-                    top.score,
-                    floor,
-                    reading.report.cells,
-                    masked.len(),
-                ) else {
+                let Some((eff_cos, eff_score)) =
+                    gate_redacted_observation(top.kind, top.cos, top.score, floor, reading.report.cells, masked.len())
+                else {
                     last_thumb = Some(thumb);
                     continue;
                 };
@@ -377,10 +355,7 @@ mod tests {
         assert_eq!(rule.check(Some(&a), &b), Wake::Global);
 
         f.wipe();
-        assert!(
-            f.rgb.iter().all(|&b| b == 0),
-            "what Drop does before the buffer is freed"
-        );
+        assert!(f.rgb.iter().all(|&b| b == 0), "what Drop does before the buffer is freed");
     }
 
     #[test]

@@ -225,16 +225,7 @@ pub fn gemm(a: &[f32], m: usize, w: &PackedW, out: &mut [f32], blk: Blocking, ep
 /// Generalized packed GEMM with optional `+ bias` epilogue, arbitrary `n_valid` (zero-padded to
 /// `NR=32`), and `Store` / `SiluMul` / `Gelu` fused epilogues. Preserves exact ascending FMA chain.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_bias(
-    a: &[f32],
-    m: usize,
-    w: &PackedW,
-    bias: Option<&[f32]>,
-    out: &mut [f32],
-    blk: Blocking,
-    epi: Epilogue,
-    threads: usize,
-) {
+pub fn gemm_bias(a: &[f32], m: usize, w: &PackedW, bias: Option<&[f32]>, out: &mut [f32], blk: Blocking, epi: Epilogue, threads: usize) {
     let (k, n_padded, n_valid) = (w.k, w.n, w.n_valid);
     assert_eq!(a.len(), m * k);
     let out_cols = match epi {
@@ -254,10 +245,7 @@ pub fn gemm_bias(
     if matches!(epi, Epilogue::SiluMul) && per_task % 2 == 1 {
         per_task += 1;
     }
-    let tasks: Vec<(usize, usize)> = (0..n_panels)
-        .step_by(per_task)
-        .map(|p| (p, (p + per_task).min(n_panels)))
-        .collect();
+    let tasks: Vec<(usize, usize)> = (0..n_panels).step_by(per_task).map(|p| (p, (p + per_task).min(n_panels))).collect();
     let out_ptr = SendPtr(out.as_mut_ptr());
     let mr = mr();
     let body = |&(p0, p1): &(usize, usize)| {
@@ -285,12 +273,7 @@ pub fn gemm_bias(
                             let valid = NR.min(out_cols.saturating_sub(col0));
                             let is_gelu = matches!(epi, Epilogue::Gelu);
                             for r in 0..rows {
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        out_ptr.0.add((r0 + r) * out_cols + col0),
-                                        valid,
-                                    )
-                                };
+                                let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((r0 + r) * out_cols + col0), valid) };
                                 match (bias, is_gelu) {
                                     (None, false) => dst.copy_from_slice(&acc[r][..valid]),
                                     (Some(b), false) => {
@@ -327,12 +310,7 @@ pub fn gemm_bias(
                             let col0 = (p / 2) * NR;
                             let valid = NR.min(out_cols.saturating_sub(col0));
                             for r in 0..rows {
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        out_ptr.0.add((r0 + r) * out_cols + col0),
-                                        valid,
-                                    )
-                                };
+                                let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((r0 + r) * out_cols + col0), valid) };
                                 for j in 0..valid {
                                     let x = g[r][j];
                                     dst[j] = x / (1.0 + (-x).exp()) * u[r][j];
@@ -491,10 +469,7 @@ pub fn dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if !is_force_scalar()
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if !is_force_scalar() && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return unsafe { dot_f32_avx2(a.as_ptr(), b.as_ptr(), n) };
         }
     }
@@ -542,10 +517,7 @@ pub fn dot_f32_i8_simd(a: &[f32], q: &[i8]) -> f32 {
     let n = a.len().min(q.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if !is_force_scalar()
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
+        if !is_force_scalar() && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return unsafe { dot_f32_i8_avx2(a.as_ptr(), q.as_ptr(), n) };
         }
     }
@@ -588,7 +560,6 @@ pub fn dot_argmax_rows_f32(x: &[f32], rows: &[f32], n_rows: usize, d: usize) -> 
     }
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // 🌟 [EMBED-CPU-PAR] candle 의 원소별 연산과 **같은 식**을 여러 코어에서 계산합니다 (candle 경로용).
 // candle CPU 의 단항·이항 연산은 한 스레드에서 돌아, 순전파의 norm(powf) · GLU(silu · 곱)가
@@ -615,7 +586,9 @@ pub fn powf2(src: &[f32], out: &mut [f32]) {
     if src.len() < PAR_MIN_ELEMS {
         f(out, src);
     } else {
-        out.par_chunks_mut(PAR_CHUNK).zip(src.par_chunks(PAR_CHUNK)).for_each(|(o, s)| f(o, s));
+        out.par_chunks_mut(PAR_CHUNK)
+            .zip(src.par_chunks(PAR_CHUNK))
+            .for_each(|(o, s)| f(o, s));
     }
 }
 
@@ -742,7 +715,11 @@ mod tests {
             Blocking::default(),
             Blocking { mc: 1, kc: 1, nc: NR },
             Blocking { mc: 7, kc: 33, nc: 2 * NR },
-            Blocking { mc: 1 << 20, kc: 1 << 20, nc: 1 << 20 },
+            Blocking {
+                mc: 1 << 20,
+                kc: 1 << 20,
+                nc: 1 << 20,
+            },
         ];
         for m in 1..=mmax {
             for blk in blockings {
@@ -798,20 +775,49 @@ mod tests {
     #[test]
     fn dot_rows_cols_equals_scalar_sum_bits() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        for &(n, d, m) in &[(1usize, 1usize, 1usize), (3, 7, 5), (17, 1152, 33), (64, 1152, 96), (256, 1152, 379), (2, 31, 64)] {
+        for &(n, d, m) in &[
+            (1usize, 1usize, 1usize),
+            (3, 7, 5),
+            (17, 1152, 33),
+            (64, 1152, 96),
+            (256, 1152, 379),
+            (2, 31, 64),
+        ] {
             let mut a = det(n * d, (n * 31 + d) as u32);
             let mut b = det(m * d, (m * 7 + d) as u32 + 99); // [m, d] 행 = 구 하나
-            // 0 · -0 · 큰 값 · 아주 작은 값 (부호 있는 0 과 넘침 경계)
-            if a.len() > 4 { a[0] = 0.0; a[1] = -0.0; a[2] = 1e30; a[3] = 1e-30; }
-            if b.len() > 4 { b[0] = -0.0; b[1] = 0.0; b[2] = 1e10; b[3] = -1e-30; }
-            if n > 1 { for k in 0..d { a[d + k] = -0.0; } } // 전부 -0 인 행
+                                                             // 0 · -0 · 큰 값 · 아주 작은 값 (부호 있는 0 과 넘침 경계)
+            if a.len() > 4 {
+                a[0] = 0.0;
+                a[1] = -0.0;
+                a[2] = 1e30;
+                a[3] = 1e-30;
+            }
+            if b.len() > 4 {
+                b[0] = -0.0;
+                b[1] = 0.0;
+                b[2] = 1e10;
+                b[3] = -1e-30;
+            }
+            if n > 1 {
+                for k in 0..d {
+                    a[d + k] = -0.0;
+                }
+            } // 전부 -0 인 행
             let mut bt = vec![0f32; d * m];
-            for j in 0..m { for k in 0..d { bt[k * m + j] = b[j * d + k]; } }
+            for j in 0..m {
+                for k in 0..d {
+                    bt[k * m + j] = b[j * d + k];
+                }
+            }
             let mut out = vec![0f32; n * m];
             pool.install(|| dot_rows_cols(&a, n, d, &bt, m, &mut out));
             for i in 0..n {
                 for j in 0..m {
-                    let want: f32 = a[i * d..(i + 1) * d].iter().zip(b[j * d..(j + 1) * d].iter()).map(|(x, y)| x * y).sum();
+                    let want: f32 = a[i * d..(i + 1) * d]
+                        .iter()
+                        .zip(b[j * d..(j + 1) * d].iter())
+                        .map(|(x, y)| x * y)
+                        .sum();
                     assert_eq!(out[i * m + j].to_bits(), want.to_bits(), "n={n} d={d} m={m} i={i} j={j}");
                 }
             }

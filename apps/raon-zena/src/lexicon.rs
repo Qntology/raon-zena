@@ -35,7 +35,11 @@ impl Reanchor {
     /// `tokenizer` or the checkpoint folder's `tokenizer.json` (google's SigLIP2 ships one there); `None` when
     /// neither exists.
     pub fn find(model: &Path, tokenizer: Option<&Path>) -> Option<Reanchor> {
-        let dir = if model.is_dir() { model.to_path_buf() } else { model.parent()?.to_path_buf() };
+        let dir = if model.is_dir() {
+            model.to_path_buf()
+        } else {
+            model.parent()?.to_path_buf()
+        };
         let tok = tokenizer.map(Path::to_path_buf).unwrap_or_else(|| dir.join("tokenizer.json"));
         tok.is_file().then(|| Reanchor {
             model: model.to_path_buf(),
@@ -80,11 +84,7 @@ pub const REANCHOR_MIN_AVAIL_RAM_MB: u64 = 650;
 
 /// Phase 6 Part 2 (`CN2-75`): 타임트라이얼 주행 중·고긴장 전투 중·저사양 메모리 부족(<650 MiB)일 때는
 /// 0.7B TextTower 로딩을 유휴 시점까지 지연시킨다.
-pub fn should_run_deferred_reanchor(
-    trial_active: bool,
-    high_tension_combat: bool,
-    avail_ram_mb: Option<u64>,
-) -> bool {
+pub fn should_run_deferred_reanchor(trial_active: bool, high_tension_combat: bool, avail_ram_mb: Option<u64>) -> bool {
     if trial_active || high_tension_combat {
         return false;
     }
@@ -300,15 +300,7 @@ pub fn spawn_service(
                         score,
                         margin,
                         outcome_sign,
-                    }) => match store.learn_safe(
-                        cc.as_deref(),
-                        &key,
-                        &span,
-                        &session_id,
-                        score,
-                        margin,
-                        outcome_sign,
-                    ) {
+                    }) => match store.learn_safe(cc.as_deref(), &key, &span, &session_id, score, margin, outcome_sign) {
                         Ok(zena_lexicon::SafeLearnOutcome::Promoted) => {
                             eprintln!("[lexicon] safe-learned '{span}' for {key} (cc={cc:?})")
                         }
@@ -389,10 +381,15 @@ mod tests {
         let v3 = vec![0.992f32, 0.126, 0.0];
         assert!(acc.observe("vision.private", &v1, 1_000).is_none());
         acc.note_privacy_event(5_000);
-        assert!(acc.observe("vision.game_battle", &v1, 10_000).is_none(), "inside 10s privacy buffer");
+        assert!(
+            acc.observe("vision.game_battle", &v1, 10_000).is_none(),
+            "inside 10s privacy buffer"
+        );
         assert!(acc.observe("vision.game_battle", &v1, 20_000).is_none());
         assert!(acc.observe("vision.game_battle", &v2, 25_000).is_none());
-        let proto = acc.observe("vision.game_battle", &v3, 30_000).expect("3 clean consistent runs emit prototype");
+        let proto = acc
+            .observe("vision.game_battle", &v3, 30_000)
+            .expect("3 clean consistent runs emit prototype");
         let norm: f32 = proto.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-4);
     }

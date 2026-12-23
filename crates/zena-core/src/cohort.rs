@@ -33,18 +33,12 @@ pub trait CohortSearchBackend {
 pub fn group_queries(queries: &[CohortQuery]) -> BTreeMap<CohortKey, Vec<CohortQuery>> {
     let mut groups: BTreeMap<CohortKey, Vec<CohortQuery>> = BTreeMap::new();
     for query in queries {
-        groups
-            .entry(query.key.clone())
-            .or_default()
-            .push(query.clone());
+        groups.entry(query.key.clone()).or_default().push(query.clone());
     }
     groups
 }
 
-pub fn run_cohort_search(
-    backend: &mut impl CohortSearchBackend,
-    queries: &[CohortQuery],
-) -> Vec<String> {
+pub fn run_cohort_search(backend: &mut impl CohortSearchBackend, queries: &[CohortQuery]) -> Vec<String> {
     let mut out = Vec::new();
     for (_, group) in group_queries(queries) {
         out.extend(backend.search(&group));

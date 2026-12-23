@@ -46,7 +46,14 @@ pub trait LexiconAnchors: Sized {
 
 impl LexiconAnchors for AnchorBank {
     fn build(lex: &zena_lexicon::Lexicon, anchors: &std::collections::HashMap<String, Vec<f32>>, scale: f32, bias: f32) -> Self {
-        AnchorBank::from_specs(&vision_specs(lex), &lex.prompting.background, |t| lex.prompting.is_background(t), anchors, scale, bias)
+        AnchorBank::from_specs(
+            &vision_specs(lex),
+            &lex.prompting.background,
+            |t| lex.prompting.is_background(t),
+            anchors,
+            scale,
+            bias,
+        )
     }
 }
 
@@ -83,5 +90,4 @@ mod tests {
             .index_of("vision.game_defeat")
             .is_none());
     }
-
 }

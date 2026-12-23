@@ -30,7 +30,12 @@ fn client_drives_the_subculture_server() {
     let cache = temp("server-cache");
     let mut c = McpClient::spawn(
         server_exe(),
-        &["--allow-path".into(), allow.display().to_string(), "--cache-dir".into(), cache.display().to_string()],
+        &[
+            "--allow-path".into(),
+            allow.display().to_string(),
+            "--cache-dir".into(),
+            cache.display().to_string(),
+        ],
     )
     .unwrap();
     assert_eq!(c.server_name(), "zena-subculture-mcp");

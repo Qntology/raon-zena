@@ -506,11 +506,10 @@ pub fn root_cause_step_fault_mask(
     if shielded_defeat {
         return u16::MAX;
     }
-    let n = step_friction_z.len().min(16).max(if (warned_trap_mask | missing_context_mask) != 0 {
-        16
-    } else {
-        0
-    });
+    let n = step_friction_z
+        .len()
+        .min(16)
+        .max(if (warned_trap_mask | missing_context_mask) != 0 { 16 } else { 0 });
     for idx in 0..n {
         let bit = 1u16 << idx;
         let broken_ctx = (missing_context_mask & bit) != 0 || (warned_trap_mask & bit) != 0;

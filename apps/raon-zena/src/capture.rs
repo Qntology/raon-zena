@@ -58,12 +58,7 @@ pub struct SyntheticSource {
 
 impl SyntheticSource {
     pub fn new(w: usize, h: usize) -> Self {
-        Self {
-            w,
-            h,
-            t: 0,
-            paused: false,
-        }
+        Self { w, h, t: 0, paused: false }
     }
 }
 

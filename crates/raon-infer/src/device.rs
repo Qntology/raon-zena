@@ -177,7 +177,10 @@ pub fn select_device(b: Backend, ordinal: usize) -> Result<Device> {
         return match try_gpu(b, ordinal)? {
             Some(d) => {
                 if !d.is_cpu() {
-                    device_cache().lock().unwrap_or_else(|e| e.into_inner()).insert((b, ordinal), d.clone());
+                    device_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((b, ordinal), d.clone());
                 }
                 Ok(d)
             }
@@ -187,7 +190,10 @@ pub fn select_device(b: Backend, ordinal: usize) -> Result<Device> {
     for cand in [Backend::Cuda, Backend::Rocm, Backend::Vulkan, Backend::Metal] {
         if let Some(d) = device_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&(cand, ordinal)) {
             let d = d.clone();
-            device_cache().lock().unwrap_or_else(|e| e.into_inner()).insert((Backend::Auto, ordinal), d.clone());
+            device_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((Backend::Auto, ordinal), d.clone());
             return Ok(d);
         }
         match try_gpu(cand, ordinal) {
@@ -319,12 +325,7 @@ pub fn drain_gpu_pool(d: &Device) {
 
 /// Drains every GPU device cached by `select_device` (safe to call on idle unload or exit).
 pub fn trim_all_opened_gpu_pools() {
-    let devs: Vec<Device> = device_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
+    let devs: Vec<Device> = device_cache().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     for d in devs {
         drain_gpu_pool(&d);
     }
@@ -348,9 +349,7 @@ pub fn trim_process_working_set() {
 /// Prevents Windows `rocblas.dll` process-exit hangs when ROCm was initialized in this process.
 /// Set `RAON_ROCM_FAST_EXIT=0` to disable for debugging.
 pub fn rocm_exit_now_if_used(code: u32) {
-    if !ROCM_USED.load(Ordering::Relaxed)
-        || std::env::var("RAON_ROCM_FAST_EXIT").is_ok_and(|v| v.trim() == "0")
-    {
+    if !ROCM_USED.load(Ordering::Relaxed) || std::env::var("RAON_ROCM_FAST_EXIT").is_ok_and(|v| v.trim() == "0") {
         return;
     }
     trim_all_opened_gpu_pools();
@@ -406,7 +405,10 @@ fn accel_faults() -> &'static Mutex<HashMap<AccelOp, bool>> {
 pub fn set_accel_fault(op: AccelOp, fail: bool) {
     accel_faults().lock().unwrap_or_else(|e| e.into_inner()).insert(op, fail);
     if fail {
-        accel_verdicts().lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, o), _| *o != op);
+        accel_verdicts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, o), _| *o != op);
     }
 }
 
@@ -495,12 +497,7 @@ fn probe_accel_op(device: &Device, op: AccelOp) -> Result<f32> {
             let x = Tensor::from_vec(det_vec(4 * 128, 4), (4, 128), &Device::Cpu)?;
             let w = Tensor::from_vec(det_vec(128, 5), 128, &Device::Cpu)?;
             let want = candle_nn::ops::rms_norm(&x, &w, 1e-6)?;
-            let got = candle_core::decoder_ops::rmsnorm_fused(
-                &x.to_device(device)?,
-                &w.to_device(device)?,
-                1e-6,
-                false,
-            )?;
+            let got = candle_core::decoder_ops::rmsnorm_fused(&x.to_device(device)?, &w.to_device(device)?, 1e-6, false)?;
             rel_err_f32(&got, &want)
         }
         AccelOp::DecoderOps => {
@@ -525,13 +522,7 @@ fn probe_accel_op(device: &Device, op: AccelOp) -> Result<f32> {
             let h = Tensor::from_vec(det_vec(2 * 64, 13), (2, 64), &Device::Cpu)?;
             let w = Tensor::from_vec(det_vec(128 * 64, 14), (128, 64), &Device::Cpu)?;
             let want = candle_core::lm_head::fused_linear_argmax_cs(&h, &w, None, None, None)?;
-            let got = candle_core::lm_head::fused_linear_argmax_cs(
-                &h.to_device(device)?,
-                &w.to_device(device)?,
-                None,
-                None,
-                None,
-            )?;
+            let got = candle_core::lm_head::fused_linear_argmax_cs(&h.to_device(device)?, &w.to_device(device)?, None, None, None)?;
             let (want_ids, _) = want.download_ids_and_mask()?;
             let (got_ids, _) = got.download_ids_and_mask()?;
             if want_ids != got_ids {
@@ -555,13 +546,7 @@ fn probe_accel_op(device: &Device, op: AccelOp) -> Result<f32> {
                 let wq = Tensor::from_vec(det_vec(64 * 256, 19), (64, 256), &Device::Cpu)?;
                 let hq_dev = hq.to_device(device)?;
                 let wq_dev = wq.to_device(device)?;
-                for dt in [
-                    GgmlDType::Q8_0,
-                    GgmlDType::Q4_0,
-                    GgmlDType::Q4K,
-                    GgmlDType::Q5K,
-                    GgmlDType::Q6K,
-                ] {
+                for dt in [GgmlDType::Q8_0, GgmlDType::Q4_0, GgmlDType::Q4K, GgmlDType::Q5K, GgmlDType::Q6K] {
                     let qt_cpu = QTensor::quantize(&wq, dt)?;
                     let want_q = candle_core::lm_head::logits_argmax_cs(&qt_cpu.forward_exact(&hq)?, None, None, None)?;
                     let qt_dev = QTensor::quantize(&wq_dev, dt)?;
@@ -623,8 +608,7 @@ mod tests {
     /// on it and agree with the CPU; if `RAON_REQUIRE_GPU=1`, missing GPU fails the test.
     #[test]
     fn the_gpu_backend_runs_and_matches_the_cpu() -> Result<()> {
-        let require_gpu = std::env::var("RAON_REQUIRE_GPU")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let require_gpu = std::env::var("RAON_REQUIRE_GPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let dev = select_device(Backend::Auto, 0)?;
         eprintln!("device: {} (compiled: {})", describe(&dev), compiled_backends().join(", "));
         if dev.is_cpu() {
@@ -665,7 +649,10 @@ mod tests {
             .to_device(&Device::Cpu)?;
             let scale = y_cpu.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
             let d = max_abs_diff(&y_cpu, &y_gpu)?;
-            assert!(d <= q_tol * scale.max(1e-3), "{dt:?} matmul differs by {d} (scale {scale}, tol {q_tol})");
+            assert!(
+                d <= q_tol * scale.max(1e-3),
+                "{dt:?} matmul differs by {d} (scale {scale}, tol {q_tol})"
+            );
         }
         #[cfg(feature = "vulkan")]
         if let Some(before) = vk_native_before {
@@ -682,8 +669,7 @@ mod tests {
 
     #[test]
     fn accel_check_verifies_all_ops_and_fault_injection() -> Result<()> {
-        let require_gpu = std::env::var("RAON_REQUIRE_GPU")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let require_gpu = std::env::var("RAON_REQUIRE_GPU").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let dev = select_device(Backend::Auto, 0)?;
         if dev.is_cpu() {
             assert!(!require_gpu, "RAON_REQUIRE_GPU=1 but no GPU device opened");

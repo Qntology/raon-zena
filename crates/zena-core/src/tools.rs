@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub use lv_sds::avatar_schema::{
-    truncate_speech, AssetAction, AvatarPart, AvatarTrack, BodyMotion, CharacterEmote, EmoteForm,
-    EmotionState, GazeTarget, ZenaAssetArgs, ZenaAvatarArgs, MAX_SPEECH_CHARS,
+    truncate_speech, AssetAction, AvatarPart, AvatarTrack, BodyMotion, CharacterEmote, EmoteForm, EmotionState, GazeTarget, ZenaAssetArgs,
+    ZenaAvatarArgs, MAX_SPEECH_CHARS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

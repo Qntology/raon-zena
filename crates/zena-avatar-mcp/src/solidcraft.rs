@@ -25,8 +25,8 @@ use serde_json::{json, Value};
 use zena_core::tools::{AvatarPart, CharacterEmote};
 
 pub use lv_avatar::solidcraft_spec::{
-    candidate_binary_paths, list_commands_compact_params, mcp_cli_args, part_script, prop_script,
-    robot_articulated_script, robot_script, NEEDED_COMMANDS,
+    candidate_binary_paths, list_commands_compact_params, mcp_cli_args, part_script, prop_script, robot_articulated_script, robot_script,
+    NEEDED_COMMANDS,
 };
 
 use crate::protocol::{result_json, McpClient};

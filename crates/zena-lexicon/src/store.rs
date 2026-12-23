@@ -19,9 +19,8 @@
 //! anchors`); at run time only the vision tower is loaded and the anchors are read from here.
 
 use crate::model::{
-    check_safe_learn_gates, node_json, node_of, vision_json, vision_of, Action, Express, Lexicon, Node,
-    SafeLearnOutcome, ScopedBinding, VisionKind, VisionPrompting, SAFE_LEARN_PROMOTE_SESSIONS,
-    SAFE_LEARN_REVOKE_REJECTS,
+    check_safe_learn_gates, node_json, node_of, vision_json, vision_of, Action, Express, Lexicon, Node, SafeLearnOutcome, ScopedBinding,
+    VisionKind, VisionPrompting, SAFE_LEARN_PROMOTE_SESSIONS, SAFE_LEARN_REVOKE_REJECTS,
 };
 use crate::phrase::{split_phrase_list, weighted_phrases};
 use anyhow::{anyhow, bail, Context, Result};
@@ -897,8 +896,7 @@ impl LexiconStore {
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "*".to_string());
         if scope_cc == "*"
-            && (node.bias.iter().any(|p| p.text.to_lowercase() == clean)
-                || node.exact_match.iter().any(|e| e.to_lowercase() == clean))
+            && (node.bias.iter().any(|p| p.text.to_lowercase() == clean) || node.exact_match.iter().any(|e| e.to_lowercase() == clean))
         {
             return Ok(SafeLearnOutcome::AlreadyKnown);
         }
@@ -908,12 +906,7 @@ impl LexiconStore {
             session_id.trim().to_string()
         };
         let (sessions_len, newly_promoted) = self.rt.block_on(async {
-            let filter = format!(
-                "cc = {} AND domain = {} AND text = {}",
-                lit(&scope_cc),
-                lit(key),
-                lit(&clean)
-            );
+            let filter = format!("cc = {} AND domain = {} AND text = {}", lit(&scope_cc), lit(key), lit(&clean));
             let mut hits = 0i64;
             let mut sessions: Vec<String> = Vec::new();
             let mut rejects = 0i64;
@@ -978,12 +971,7 @@ impl LexiconStore {
             .unwrap_or_else(|| "*".to_string());
         let clean = text.trim().to_lowercase();
         let revoked = self.rt.block_on(async {
-            let filter = format!(
-                "cc = {} AND domain = {} AND text = {}",
-                lit(&scope_cc),
-                lit(domain),
-                lit(&clean)
-            );
+            let filter = format!("cc = {} AND domain = {} AND text = {}", lit(&scope_cc), lit(domain), lit(&clean));
             let mut existing: Option<(i64, String, i64, i64)> = None;
             for b in self.rows(SCOPED_BINDINGS, Some(filter.clone())).await? {
                 if b.num_rows() > 0 {
@@ -1020,8 +1008,13 @@ impl LexiconStore {
                 ],
             )?;
             t.add(batch).execute().await?;
-            self.commit(&format!("learn-reject [{scope_cc}] {domain}: {clean} ({next_rejects})"), None, None, None)
-                .await?;
+            self.commit(
+                &format!("learn-reject [{scope_cc}] {domain}: {clean} ({next_rejects})"),
+                None,
+                None,
+                None,
+            )
+            .await?;
             Ok(false)
         })?;
         if revoked && scope_cc == "*" {
@@ -1508,35 +1501,42 @@ mod tests {
         );
         // Gate 2: PII / hex hash / function word blocked.
         assert_eq!(
-            s.learn_safe(Some("shop.com"), "coach.game_tip", "user@example.com", "s1", 0.90, 0.25, 1).unwrap(),
+            s.learn_safe(Some("shop.com"), "coach.game_tip", "user@example.com", "s1", 0.90, 0.25, 1)
+                .unwrap(),
             SafeLearnOutcome::Rejected(crate::SafeLearnReject::ScrubRejected)
         );
         assert_eq!(
-            s.learn_safe(Some("shop.com"), "coach.game_tip", "0x1234abcd", "s1", 0.90, 0.25, 1).unwrap(),
+            s.learn_safe(Some("shop.com"), "coach.game_tip", "0x1234abcd", "s1", 0.90, 0.25, 1)
+                .unwrap(),
             SafeLearnOutcome::Rejected(crate::SafeLearnReject::ScrubRejected)
         );
         // Gate 3: Low margin or negative outcome blocked.
         assert_eq!(
-            s.learn_safe(Some("shop.com"), "coach.game_tip", "쿠폰우회", "s1", 0.85, 0.05, 1).unwrap(),
+            s.learn_safe(Some("shop.com"), "coach.game_tip", "쿠폰우회", "s1", 0.85, 0.05, 1)
+                .unwrap(),
             SafeLearnOutcome::Rejected(crate::SafeLearnReject::LowConfidenceOrBadOutcome)
         );
         assert_eq!(
-            s.learn_safe(Some("shop.com"), "coach.game_tip", "쿠폰우회", "s1", 0.85, 0.25, -1).unwrap(),
+            s.learn_safe(Some("shop.com"), "coach.game_tip", "쿠폰우회", "s1", 0.85, 0.25, -1)
+                .unwrap(),
             SafeLearnOutcome::Rejected(crate::SafeLearnReject::LowConfidenceOrBadOutcome)
         );
         // Gate 4: Same session repeated 5 times stays at 1 session (no burst promotion); 3 distinct sessions promote.
         for _ in 0..5 {
             assert_eq!(
-                s.learn_safe(Some("shop.com"), "coach.game_tip", "간편우회", "same-sess", 0.88, 0.22, 1).unwrap(),
+                s.learn_safe(Some("shop.com"), "coach.game_tip", "간편우회", "same-sess", 0.88, 0.22, 1)
+                    .unwrap(),
                 SafeLearnOutcome::PendingSessions(1)
             );
         }
         assert_eq!(
-            s.learn_safe(Some("shop.com"), "coach.game_tip", "간편우회", "sess-2", 0.88, 0.22, 1).unwrap(),
+            s.learn_safe(Some("shop.com"), "coach.game_tip", "간편우회", "sess-2", 0.88, 0.22, 1)
+                .unwrap(),
             SafeLearnOutcome::PendingSessions(2)
         );
         assert_eq!(
-            s.learn_safe(Some("shop.com"), "coach.game_tip", "간편우회", "sess-3", 0.88, 0.22, 1).unwrap(),
+            s.learn_safe(Some("shop.com"), "coach.game_tip", "간편우회", "sess-3", 0.88, 0.22, 1)
+                .unwrap(),
             SafeLearnOutcome::Promoted
         );
         // 2 rejections automatically revoke the binding and record an audit trail!
@@ -1548,7 +1548,9 @@ mod tests {
         // Privacy visual anchor immutability: refusing prototype overwrite on vision.private!
         let proto = vec![1.0 / (ANCHOR_DIMS as f32).sqrt(); ANCHOR_DIMS];
         assert!(!s.upsert_visual_prototype("vision.private", &proto, "raon-ve-so400m-v1").unwrap());
-        assert!(s.upsert_visual_prototype("vision.game_battle", &proto, "raon-ve-so400m-v1").unwrap());
+        assert!(s
+            .upsert_visual_prototype("vision.game_battle", &proto, "raon-ve-so400m-v1")
+            .unwrap());
         assert!(s.anchors().unwrap().vectors.contains_key("proto::vision.game_battle"));
         drop(s);
         let _ = std::fs::remove_dir_all(dir);

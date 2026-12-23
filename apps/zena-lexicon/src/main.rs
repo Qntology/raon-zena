@@ -188,7 +188,8 @@ fn main() -> Result<()> {
             println!("restored revision {rev} as revision {}", store.rollback(rev)?);
         }
         "anchors" | "nearest" => {
-            let model = model.ok_or_else(|| anyhow!("--model <Raon-VisionEncoder or google/siglip2-so400m-patch16-naflex dir> is required"))?;
+            let model =
+                model.ok_or_else(|| anyhow!("--model <Raon-VisionEncoder or google/siglip2-so400m-patch16-naflex dir> is required"))?;
             let tokenizer = tokenizer.ok_or_else(|| anyhow!("--tokenizer <timm/ViT-SO400M-16-SigLIP2-256 tokenizer.json> is required"))?;
             let dev = raon_infer::device::select_device(device, 0)?;
             let t = std::time::Instant::now();

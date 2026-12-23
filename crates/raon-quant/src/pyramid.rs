@@ -566,11 +566,7 @@ pub fn plan_raon_ve(st: &SafeTensors, cfg: &PyramidConfig) -> Result<Plan> {
             items.push(spine(st, name, Some(hidden_pad(name)?))?);
             continue;
         }
-        if info.shape.len() != 2
-            || name.contains("patch_embed")
-            || name.contains("pos_embed")
-            || name.contains("position_embedding")
-        {
+        if info.shape.len() != 2 || name.contains("patch_embed") || name.contains("pos_embed") || name.contains("position_embedding") {
             items.push(spine(st, name, None)?);
             continue;
         }

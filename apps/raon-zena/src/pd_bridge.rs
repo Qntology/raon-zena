@@ -28,17 +28,15 @@ use lv_agent::gates::drop_verdict_words;
 use nlp_nms_router::embed::{HashedNgramEmbedder, SharedEmbedder, TextEmbedder};
 use premium_discount_filter::{LocalFilter, Verdict as FilterVerdict};
 use premium_discount_identity::{hash_id, is_bip39_word, is_valid_phrase};
-use premium_discount_mcp::client::{
-    try_lock_for, PdSyncClient, RejectionNotice, SyncLoop, SyncSnapshot, SYNC_INTERVAL,
-};
+use premium_discount_mcp::client::{try_lock_for, PdSyncClient, RejectionNotice, SyncLoop, SyncSnapshot, SYNC_INTERVAL};
 use premium_discount_nav::{
     app_hash as nav_app_hash, element_hash, BehaviorParams, Checkpoint, Collection as NavCollection, Episode, Gesture, ReduceOptions,
     Role as NavRole, Run as NavRun, StepKind, UniversalChoiceBook, UniversalChoiceKind, CROSS_BOUNDARY_BOUNCE_WINDOW_MS,
 };
 use premium_discount_relay::{
-    curate_cross_scope, select_perforated_paragraphs, supersede_sync, Entry as RelayEntry,
-    PerforatedText, QuarantineEntry, QuarantineLedger, QuarantineSyncState, Record as RelayRecord,
-    RelayConfig, Sentence as RelaySentence, Standing, SupersedeFacts, Token as RelayToken,
+    curate_cross_scope, select_perforated_paragraphs, supersede_sync, Entry as RelayEntry, PerforatedText, QuarantineEntry,
+    QuarantineLedger, QuarantineSyncState, Record as RelayRecord, RelayConfig, Sentence as RelaySentence, Standing, SupersedeFacts,
+    Token as RelayToken,
 };
 use premium_discount_schema::envelope;
 use premium_discount_window::{sensitive_title, VisibleWindowEntry, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT};
@@ -46,8 +44,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zena_core::brief::{prompt_label, AnalyticBrief};
 use zena_core::claims::{
-    extract_claim_for_query, scrub_claim_for_prompt, CandidateKind, Grade, PackedVerdictSlot,
-    RecordStatus, VerdictCandidate, VerdictSlotPacker,
+    extract_claim_for_query, scrub_claim_for_prompt, CandidateKind, Grade, PackedVerdictSlot, RecordStatus, VerdictCandidate,
+    VerdictSlotPacker,
 };
 use zena_core::hydrate::{LabelHydrator, RemoteHit};
 use zena_core::ingress_guard::{IngressPiiScrubber, IngressVerdict};
@@ -55,10 +53,9 @@ use zena_core::reference::{normalize_cc, ContextualQueryPlan};
 use zena_sds::ScopeStat;
 use zena_verdict::feedback::RETRACT_WINDOW_MS;
 use zena_verdict::{
-    apply_feedback_to_ledger, attribute_and_update_duels, duel_for_item, extract_pragmatic_feedback,
-    local_params, outperforms, record_demotion, toggle_pin, AttributionCandidate, Baselines, Case,
-    CreditTargetKind, CrossTrialMemory, ExtractedFeedback, FeedbackContext, FeedbackToken,
-    GlobalVerdict, LocalVerdictEntry, Obs, Tier, UserPin, VerdictPairView,
+    apply_feedback_to_ledger, attribute_and_update_duels, duel_for_item, extract_pragmatic_feedback, local_params, outperforms,
+    record_demotion, toggle_pin, AttributionCandidate, Baselines, Case, CreditTargetKind, CrossTrialMemory, ExtractedFeedback,
+    FeedbackContext, FeedbackToken, GlobalVerdict, LocalVerdictEntry, Obs, Tier, UserPin, VerdictPairView,
 };
 
 use crate::browser_uia::{build_live_web_rows, WebAnalyticTierRow};
@@ -187,9 +184,7 @@ pub fn detect_seed_phrase_checked(text: &str) -> Option<(usize, usize)> {
         while end_idx + 1 < tokens.len() && tokens[end_idx + 1].bip39 {
             let sep = &text[tokens[end_idx].end..tokens[end_idx + 1].start];
             let sep_ok = sep.bytes().all(|b| {
-                b.is_ascii_whitespace()
-                    || b.is_ascii_digit()
-                    || matches!(b, b',' | b'.' | b'-' | b'/' | b':' | b')' | b'(' | b';' | b'#')
+                b.is_ascii_whitespace() || b.is_ascii_digit() || matches!(b, b',' | b'.' | b'-' | b'/' | b':' | b')' | b'(' | b';' | b'#')
             });
             if !sep_ok {
                 break;
@@ -203,17 +198,10 @@ pub fn detect_seed_phrase_checked(text: &str) -> Option<(usize, usize)> {
         if run_len >= 12 {
             let span_start = tokens[idx].start;
             let span_end = tokens[end_idx].end;
-            let lowers: Vec<String> = tokens[idx..=end_idx]
-                .iter()
-                .map(|t| t.word.to_ascii_lowercase())
-                .collect();
+            let lowers: Vec<String> = tokens[idx..=end_idx].iter().map(|t| t.word.to_ascii_lowercase()).collect();
             let refs: Vec<&str> = lowers.iter().map(String::as_str).collect();
-            let numbered = numbered_gaps >= 6
-                || (idx == 0 && is_numbered_sep(&text[..span_start]) && numbered_gaps >= 5);
-            if run_has_valid_checksum(&refs)
-                || numbered
-                || run_has_seed_context(text, span_start, span_end)
-            {
+            let numbered = numbered_gaps >= 6 || (idx == 0 && is_numbered_sep(&text[..span_start]) && numbered_gaps >= 5);
+            if run_has_valid_checksum(&refs) || numbered || run_has_seed_context(text, span_start, span_end) {
                 return Some((span_start, span_end));
             }
         }
@@ -226,19 +214,11 @@ pub fn detect_seed_phrase_checked(text: &str) -> Option<(usize, usize)> {
 /// a checkout/payment title, or tiny <= 16 px host windows) so `GameOverlayUI.exe` sitting behind a
 /// Steam game does not permanently lock capture. Interactive checkout overlays remain untouched.
 pub fn filter_dormant_game_overlays(windows: Vec<VisibleWindowEntry>) -> Vec<VisibleWindowEntry> {
-    windows
-        .into_iter()
-        .filter(|w| !is_dormant_game_overlay(w))
-        .collect()
+    windows.into_iter().filter(|w| !is_dormant_game_overlay(w)).collect()
 }
 
 pub fn is_dormant_game_overlay(w: &VisibleWindowEntry) -> bool {
-    let exe = w
-        .info
-        .exe_name
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let exe = w.info.exe_name.as_deref().unwrap_or_default().to_ascii_lowercase();
     let is_overlay = GAME_OVERLAY_PREFIXES.iter().any(|p| exe.starts_with(p));
     if !is_overlay {
         return false;
@@ -338,9 +318,10 @@ impl LocalMirrorIndex {
             return false;
         }
         for notes in self.by_cc.values_mut() {
-            if let Some(n) = notes.iter_mut().find(|n| {
-                n.request_id == request_id || n.server_id.as_deref() == Some(request_id)
-            }) {
+            if let Some(n) = notes
+                .iter_mut()
+                .find(|n| n.request_id == request_id || n.server_id.as_deref() == Some(request_id))
+            {
                 if n.cc != dst && !n.bridged_targets.contains(&dst) {
                     n.bridged_targets.push(dst);
                 }
@@ -390,12 +371,7 @@ impl LocalMirrorIndex {
                 }
                 continue;
             }
-            let text = row
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let text = row.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
             if text.is_empty() {
                 continue;
             }
@@ -416,27 +392,12 @@ impl LocalMirrorIndex {
     }
 
     /// Immediately mirrors a locally dropped note before `SyncLoop` completes.
-    pub fn enqueue_optimistic(
-        &mut self,
-        request_id: &str,
-        cc: &str,
-        to: Option<&str>,
-        text: &str,
-        now_ms: i64,
-    ) {
+    pub fn enqueue_optimistic(&mut self, request_id: &str, cc: &str, to: Option<&str>, text: &str, now_ms: i64) {
         let cc = normalize_cc(cc);
         if cc.is_empty() || text.trim().is_empty() {
             return;
         }
-        self.upsert_note(
-            request_id,
-            None,
-            &cc,
-            to.map(str::to_string),
-            text.trim(),
-            "queued",
-            now_ms,
-        );
+        self.upsert_note(request_id, None, &cc, to.map(str::to_string), text.trim(), "queued", now_ms);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -495,21 +456,13 @@ impl LocalMirrorIndex {
     }
 
     pub fn notes_in_cc(&self, cc: &str) -> &[MirroredLocalNote] {
-        self.by_cc
-            .get(&normalize_cc(cc))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.by_cc.get(&normalize_cc(cc)).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Fast in-memory search (Track Fast): applies scope boost (+0.12 L1, +0.06 L2) and cosine floor,
     /// guarantees 0 `rejected` / `failed` notes, marks `missing` as local-only, and surfaces notes
     /// explicitly bridged into `plan.scopes.cc` via cross-app RelayKey federation (`CN2-71`).
-    pub fn search_fast(
-        &self,
-        plan: &ContextualQueryPlan,
-        query_vec: &[f32],
-        local_grade: &dyn Fn(&str) -> Grade,
-    ) -> Vec<VerdictCandidate> {
+    pub fn search_fast(&self, plan: &ContextualQueryPlan, query_vec: &[f32], local_grade: &dyn Fn(&str) -> Grade) -> Vec<VerdictCandidate> {
         let mut out = Vec::new();
         let target_cc = &plan.scopes.cc;
         let matching_notes = self
@@ -533,10 +486,7 @@ impl LocalMirrorIndex {
             let Some((_, boosted)) = plan.scopes.boosted(effective_cc, note.to.as_deref(), cos) else {
                 continue;
             };
-            let id = note
-                .server_id
-                .clone()
-                .unwrap_or_else(|| note.request_id.clone());
+            let id = note.server_id.clone().unwrap_or_else(|| note.request_id.clone());
             let local = local_grade(&id);
             let status = if note.state == "missing" {
                 RecordStatus::Missing
@@ -657,13 +607,7 @@ impl SceneRagCache {
     }
 
     /// Looks up cached slots for the current `privacy_epoch` within TTL.
-    pub fn get(
-        &mut self,
-        cc: &str,
-        rewritten_query: &str,
-        current_privacy_epoch: u64,
-        now_ms: u64,
-    ) -> Option<Vec<PackedVerdictSlot>> {
+    pub fn get(&mut self, cc: &str, rewritten_query: &str, current_privacy_epoch: u64, now_ms: u64) -> Option<Vec<PackedVerdictSlot>> {
         self.get_scoped(cc, "", "", "", rewritten_query, current_privacy_epoch, now_ms)
     }
 
@@ -679,10 +623,8 @@ impl SceneRagCache {
         now_ms: u64,
     ) -> Option<Vec<PackedVerdictSlot>> {
         let ttl = self.ttl_ms;
-        self.entries.retain(|_, v| {
-            v.privacy_epoch == current_privacy_epoch
-                && now_ms.saturating_sub(v.stored_at_ms) <= ttl
-        });
+        self.entries
+            .retain(|_, v| v.privacy_epoch == current_privacy_epoch && now_ms.saturating_sub(v.stored_at_ms) <= ttl);
         self.entries
             .get(&Self::key_scoped(cc, screen_key, checkpoint_to, prereq_digest, rewritten_query))
             .map(|e| e.slots.clone())
@@ -870,7 +812,10 @@ impl ZoneVault {
 
     /// 기기 안 파일에서 읽는다 (없거나 깨졌으면 빈 보관함). 코스 · 단계 해시와 구간 시간만 들어 있다 (글 · 라벨 없음)
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     /// 기기 안 파일에 쓴다 (임시 파일에 쓰고 바꿔 넣는다)
@@ -933,8 +878,7 @@ impl McpDeepSearcher {
 
 impl DeepSearcher for McpDeepSearcher {
     fn search_merged(&self, plan: &ContextualQueryPlan, budget: Duration) -> anyhow::Result<Value> {
-        let mut guard = try_lock_for(&self.client, budget)
-            .ok_or_else(|| anyhow::anyhow!("sync client busy past interactive budget"))?;
+        let mut guard = try_lock_for(&self.client, budget).ok_or_else(|| anyhow::anyhow!("sync client busy past interactive budget"))?;
         let mut args = json!({
             "query": plan.rewritten_query,
             "cc": plan.scopes.cc,
@@ -1035,9 +979,7 @@ impl RagCoordinator {
 
         if let Ok(mut cache) = self.cache.lock() {
             if let Some(slots) = cache.get(&plan.scopes.cc, &plan.rewritten_query, p_epoch, now_ms) {
-                if self.ask_epoch.load(Ordering::Acquire) != epoch
-                    || self.privacy_epoch.load(Ordering::Acquire) != p_epoch
-                {
+                if self.ask_epoch.load(Ordering::Acquire) != epoch || self.privacy_epoch.load(Ordering::Acquire) != p_epoch {
                     return RagOutcome::Cancelled { epoch };
                 }
                 return RagOutcome::Ready {
@@ -1058,9 +1000,7 @@ impl RagCoordinator {
         let fast_slots = self.pack_with_quarantine(&plan.scopes.cc, fast_candidates.clone(), None);
 
         let Some(deep) = self.deep.clone() else {
-            if self.ask_epoch.load(Ordering::Acquire) != epoch
-                || self.privacy_epoch.load(Ordering::Acquire) != p_epoch
-            {
+            if self.ask_epoch.load(Ordering::Acquire) != epoch || self.privacy_epoch.load(Ordering::Acquire) != p_epoch {
                 return RagOutcome::Cancelled { epoch };
             }
             return RagOutcome::Ready {
@@ -1087,24 +1027,11 @@ impl RagCoordinator {
                 let Ok(val) = deep.search_merged(&plan_bg, budget) else {
                     return;
                 };
-                let slots = build_merged_slots(
-                    &val,
-                    &plan_bg,
-                    &mirror_bg,
-                    &quarantine_bg,
-                    grade_bg.as_ref(),
-                );
+                let slots = build_merged_slots(&val, &plan_bg, &mirror_bg, &quarantine_bg, grade_bg.as_ref());
                 let cur_p = privacy_bg.load(Ordering::Acquire);
                 if cur_p == p_epoch && !slots.is_empty() {
                     if let Ok(mut c) = cache_bg.lock() {
-                        c.insert(
-                            &plan_bg.scopes.cc,
-                            &plan_bg.rewritten_query,
-                            p_epoch,
-                            cur_p,
-                            slots.clone(),
-                            now_ms,
-                        );
+                        c.insert(&plan_bg.scopes.cc, &plan_bg.rewritten_query, p_epoch, cur_p, slots.clone(), now_ms);
                     }
                 }
                 let _ = tx.send(slots);
@@ -1113,9 +1040,7 @@ impl RagCoordinator {
 
         let deadline = Instant::now() + self.soft_deadline;
         loop {
-            if self.ask_epoch.load(Ordering::Acquire) != epoch
-                || self.privacy_epoch.load(Ordering::Acquire) != p_epoch
-            {
+            if self.ask_epoch.load(Ordering::Acquire) != epoch || self.privacy_epoch.load(Ordering::Acquire) != p_epoch {
                 return RagOutcome::Cancelled { epoch };
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -1129,16 +1054,10 @@ impl RagCoordinator {
             }
             match rx.recv_timeout(rem.min(Duration::from_millis(10))) {
                 Ok(deep_slots) => {
-                    if self.ask_epoch.load(Ordering::Acquire) != epoch
-                        || self.privacy_epoch.load(Ordering::Acquire) != p_epoch
-                    {
+                    if self.ask_epoch.load(Ordering::Acquire) != epoch || self.privacy_epoch.load(Ordering::Acquire) != p_epoch {
                         return RagOutcome::Cancelled { epoch };
                     }
-                    let slots = if deep_slots.is_empty() {
-                        fast_slots
-                    } else {
-                        deep_slots
-                    };
+                    let slots = if deep_slots.is_empty() { fast_slots } else { deep_slots };
                     return RagOutcome::Ready {
                         epoch,
                         health: RagHealth::FreshMerged,
@@ -1148,9 +1067,7 @@ impl RagCoordinator {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if self.ask_epoch.load(Ordering::Acquire) != epoch
-                        || self.privacy_epoch.load(Ordering::Acquire) != p_epoch
-                    {
+                    if self.ask_epoch.load(Ordering::Acquire) != epoch || self.privacy_epoch.load(Ordering::Acquire) != p_epoch {
                         return RagOutcome::Cancelled { epoch };
                     }
                     return RagOutcome::Ready {
@@ -1232,11 +1149,7 @@ fn build_merged_slots(
                 .or_else(|| m.get("tier"))
                 .and_then(Value::as_str),
         );
-        let text = m
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let text = m.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
         if let Some(txt) = text {
             let local = local_grade(&id);
@@ -1247,11 +1160,7 @@ fn build_merged_slots(
             } else {
                 RecordStatus::Active
             };
-            let global = if status == RecordStatus::Missing {
-                Grade::Unrated
-            } else {
-                global
-            };
+            let global = if status == RecordStatus::Missing { Grade::Unrated } else { global };
             candidates.push(VerdictCandidate {
                 record_id: id,
                 cc,
@@ -1331,11 +1240,7 @@ fn tier_to_grade(t: Tier) -> Grade {
 }
 
 fn canonical_topic_of(label: &str, claim: Option<&str>) -> String {
-    let src = if !label.trim().is_empty() {
-        label
-    } else {
-        claim.unwrap_or("")
-    };
+    let src = if !label.trim().is_empty() { label } else { claim.unwrap_or("") };
     src.split_whitespace()
         .find(|w| w.chars().count() >= 2)
         .unwrap_or(src)
@@ -1370,23 +1275,14 @@ pub struct PrewarmGuard {
 }
 
 impl PrewarmGuard {
-    pub fn should_fire(
-        &mut self,
-        now_ms: u64,
-        privacy_locked: bool,
-        busy: bool,
-        ram_mb: Option<u64>,
-    ) -> bool {
+    pub fn should_fire(&mut self, now_ms: u64, privacy_locked: bool, busy: bool, ram_mb: Option<u64>) -> bool {
         if self.suppressed.load(Ordering::Acquire) || privacy_locked || busy {
             return false;
         }
         if ram_mb.is_some_and(|mb| mb < MIN_PREWARM_AVAIL_RAM_MB) {
             return false;
         }
-        if self
-            .last_attempt_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < PREWARM_DEBOUNCE_MS)
-        {
+        if self.last_attempt_ms.is_some_and(|t| now_ms.saturating_sub(t) < PREWARM_DEBOUNCE_MS) {
             return false;
         }
         self.last_attempt_ms = Some(now_ms);
@@ -1424,13 +1320,7 @@ impl OutcomeVoteGate {
         effective_weight: f64,
         sign: i32,
     ) -> Option<(String, i32)> {
-        if !self.consent_share_outcomes
-            || !is_remote
-            || !decisive
-            || sign == 0
-            || credit < 0.8
-            || effective_weight < 0.8
-        {
+        if !self.consent_share_outcomes || !is_remote || !decisive || sign == 0 || credit < 0.8 || effective_weight < 0.8 {
             return None;
         }
         let Some(id) = eval_id.filter(|s| !s.is_empty()) else {
@@ -1515,32 +1405,23 @@ pub struct LocalVerdictStore {
 }
 
 impl LocalVerdictStore {
-    pub fn ensure_record(
-        &mut self,
-        record_id: &str,
-        cc: &str,
-        to: Option<&str>,
-        label: &str,
-        sync_state: &str,
-    ) -> &mut LocalRecordState {
-        self.records
-            .entry(record_id.to_string())
-            .or_insert_with(|| LocalRecordState {
-                record_id: record_id.to_string(),
-                server_id: None,
-                cc: normalize_cc(cc),
-                to: to.map(str::to_string),
-                label: prompt_label(label),
-                sync_state: sync_state.to_string(),
-                obs: Vec::new(),
-                entry: LocalVerdictEntry::default(),
-                pin: None,
-                pin_set_at_ms: 0,
-                wins: 0,
-                losses: 0,
-                global: None,
-                track: "eval".to_string(),
-            })
+    pub fn ensure_record(&mut self, record_id: &str, cc: &str, to: Option<&str>, label: &str, sync_state: &str) -> &mut LocalRecordState {
+        self.records.entry(record_id.to_string()).or_insert_with(|| LocalRecordState {
+            record_id: record_id.to_string(),
+            server_id: None,
+            cc: normalize_cc(cc),
+            to: to.map(str::to_string),
+            label: prompt_label(label),
+            sync_state: sync_state.to_string(),
+            obs: Vec::new(),
+            entry: LocalVerdictEntry::default(),
+            pin: None,
+            pin_set_at_ms: 0,
+            wins: 0,
+            losses: 0,
+            global: None,
+            track: "eval".to_string(),
+        })
     }
 
     /// Phase 4 Part 2 (`CN2-51`): 개인 지름길 승리(`ShortcutWinV2`)를 로컬 `nav` 트랙 + 대결 원장에 기록한다.
@@ -1616,13 +1497,7 @@ impl LocalVerdictStore {
 
     /// Reversible `▲`/`▼` manual pin (FC-09): overrides statistics immediately, releases on second
     /// click, records `demoted` in `ScopeStat` on `▼`, and produces ZERO outbound server packets.
-    pub fn toggle_pin(
-        &mut self,
-        record_id: &str,
-        clicked: UserPin,
-        now_ms: i64,
-        quarantine: &QuarantineLedger,
-    ) -> Option<VerdictPairView> {
+    pub fn toggle_pin(&mut self, record_id: &str, clicked: UserPin, now_ms: i64, quarantine: &QuarantineLedger) -> Option<VerdictPairView> {
         let params = local_params();
         let rec = self.records.get_mut(record_id)?;
         let was_demoted = rec.pin == Some(UserPin::Demoted);
@@ -1651,14 +1526,7 @@ impl LocalVerdictStore {
         let extracted = extract_pragmatic_feedback(utterance, tokens, "ko", *ctx)?;
         let params = local_params();
         if let Some(rec) = self.records.get_mut(record_id) {
-            apply_feedback_to_ledger(
-                &mut rec.obs,
-                &extracted,
-                credit,
-                now_ms,
-                RETRACT_WINDOW_MS,
-                &params,
-            );
+            apply_feedback_to_ledger(&mut rec.obs, &extracted, credit, now_ms, RETRACT_WINDOW_MS, &params);
         }
         Some(extracted)
     }
@@ -1689,10 +1557,7 @@ impl LocalVerdictStore {
         let mut outbound = Vec::new();
         let decisive = report.shares.len() == 1;
         for share in &report.shares {
-            if !matches!(
-                share.target_kind,
-                CreditTargetKind::RagRecord | CreditTargetKind::CourseCheckpoint
-            ) {
+            if !matches!(share.target_kind, CreditTargetKind::RagRecord | CreditTargetKind::CourseCheckpoint) {
                 continue;
             }
             if let Some(rec) = self.records.get_mut(&share.target_id) {
@@ -1727,12 +1592,7 @@ impl LocalVerdictStore {
     }
 
     /// Computes non-blended `VerdictPairView` (`pd-verdict/2` local vs server recipe global).
-    pub fn pair_view(
-        &mut self,
-        record_id: &str,
-        now_ms: i64,
-        quarantine: &QuarantineLedger,
-    ) -> VerdictPairView {
+    pub fn pair_view(&mut self, record_id: &str, now_ms: i64, quarantine: &QuarantineLedger) -> VerdictPairView {
         let params = local_params();
         let Some(rec) = self.records.get_mut(record_id) else {
             return VerdictPairView::resolve(None, None, None, None, None);
@@ -1740,8 +1600,7 @@ impl LocalVerdictStore {
         let standing = |_id: &str| Standing::default();
         let active_sup = quarantine.active_superseder(&rec.cc, record_id, standing);
         let superseded = active_sup.is_some();
-        let pin_superseded_after = rec.pin == Some(UserPin::Promoted)
-            && active_sup.is_some_and(|e| e.new_at_ms > rec.pin_set_at_ms);
+        let pin_superseded_after = rec.pin == Some(UserPin::Promoted) && active_sup.is_some_and(|e| e.new_at_ms > rec.pin_set_at_ms);
         let duel = duel_for_item(&self.scope_stat, record_id);
         let track = if rec.track.is_empty() {
             "eval".to_string()
@@ -1761,19 +1620,11 @@ impl LocalVerdictStore {
         let recall_in = rec.entry.recall_input(&rec.obs);
         let user_pin = rec.pin.map(|p| (p, pin_superseded_after));
         let wl = (rec.wins + rec.losses > 0).then_some((rec.wins, rec.losses));
-        let global: Option<GlobalVerdict<'_>> = rec
-            .global
-            .as_ref()
-            .map(|(t, g, ud, recipe)| (*t, *g, *ud, recipe.as_str()));
+        let global: Option<GlobalVerdict<'_>> = rec.global.as_ref().map(|(t, g, ud, recipe)| (*t, *g, *ud, recipe.as_str()));
         VerdictPairView::resolve(judged.as_ref(), recall_in, user_pin, wl, global)
     }
 
-    pub fn drawer_items(
-        &mut self,
-        cc: Option<&str>,
-        now_ms: i64,
-        quarantine: &QuarantineLedger,
-    ) -> Vec<DrawerItem> {
+    pub fn drawer_items(&mut self, cc: Option<&str>, now_ms: i64, quarantine: &QuarantineLedger) -> Vec<DrawerItem> {
         let norm_cc = cc.map(normalize_cc);
         let ids: Vec<String> = self
             .records
@@ -1973,13 +1824,7 @@ impl PdBridge {
             }
         }
 
-        let rag = Arc::new(RagCoordinator::new(
-            ask_epoch,
-            privacy_epoch,
-            mirror,
-            quarantine,
-            deep_opt,
-        ));
+        let rag = Arc::new(RagCoordinator::new(ask_epoch, privacy_epoch, mirror, quarantine, deep_opt));
         let zone_vault = ZoneVault::load(&zone_vault_path(&quarantine_path));
 
         Self {
@@ -2010,7 +1855,16 @@ impl PdBridge {
     /// 사용자가 배지를 골랐다 (`OverlayAction::BadgePicked`). 보이는 배지 풀과 함께 선택 장부에 넣고(목록이면 위치 감쇠 사전분포),
     /// 도착 화면을 떠날 때 1-hop 결과를 넣으려고 기다린다. 고른 요소는 이번 런의 체크포인트다
     #[allow(clippy::too_many_arguments)]
-    pub fn on_badge_picked(&mut self, cc: &str, screen: &str, anchor: &str, label: &str, visible_labels: &[&str], vertical_list: bool, now_ms: i64) {
+    pub fn on_badge_picked(
+        &mut self,
+        cc: &str,
+        screen: &str,
+        anchor: &str,
+        label: &str,
+        visible_labels: &[&str],
+        vertical_list: bool,
+        now_ms: i64,
+    ) {
         if label.trim().is_empty() {
             return;
         }
@@ -2018,7 +1872,12 @@ impl PdBridge {
         let keys: Vec<String> = visible_labels.iter().map(|l| Self::choice_key(cc, l)).collect();
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         self.choice_book.observe_pick(&key, &refs, vertical_list);
-        self.pending_pick = Some(PendingPick { key, pick_screen: screen.to_string(), same_screen_friction: None, arrived: None });
+        self.pending_pick = Some(PendingPick {
+            key,
+            pick_screen: screen.to_string(),
+            same_screen_friction: None,
+            arrived: None,
+        });
         if let Some(h) = element_hash(screen, anchor) {
             self.push_checkpoint(cc, Checkpoint::new(now_ms, StepKind::Element, h, Some(Gesture::Press)));
         }
@@ -2026,7 +1885,15 @@ impl PdBridge {
 
     /// 화면이 바뀌었다 (`done` = 떠난 화면의 끝난 에피소드). 고른 화면을 떠났으면 그 화면의 마찰을 적고 도착을 기다린다. 도착 화면을
     /// 떠났으면 머문 시간 · 되돌아옴(8초 안에 고른 화면으로) · 도착 화면 마찰로 1-hop 결과를 넣는다. 새 화면은 체크포인트다
-    pub fn on_screen_changed(&mut self, cc: &str, done_screen: &str, done: Option<&Episode>, next_screen: &str, p: &BehaviorParams, now_ms: i64) {
+    pub fn on_screen_changed(
+        &mut self,
+        cc: &str,
+        done_screen: &str,
+        done: Option<&Episode>,
+        next_screen: &str,
+        p: &BehaviorParams,
+        now_ms: i64,
+    ) {
         let friction = done.map_or(0.0, |e| e.friction(p));
         let settled = match self.pending_pick.as_mut() {
             Some(pp) if pp.arrived.is_none() && pp.pick_screen == done_screen => {
@@ -2055,7 +1922,10 @@ impl PdBridge {
     pub fn on_defeat(&mut self, now_ms: i64) {
         if let Some(pp) = self.pending_pick.take() {
             match pp.arrived {
-                Some((_, at)) => self.choice_book.observe_post_pick_1hop(&pp.key, pp.same_screen_friction.unwrap_or(0.0), Some(now_ms - at), true, 0.0),
+                Some((_, at)) => {
+                    self.choice_book
+                        .observe_post_pick_1hop(&pp.key, pp.same_screen_friction.unwrap_or(0.0), Some(now_ms - at), true, 0.0)
+                }
                 None => self.pending_pick = Some(pp),
             }
         }
@@ -2064,7 +1934,10 @@ impl PdBridge {
     fn push_checkpoint(&mut self, cc: &str, cp: Checkpoint) {
         let cc = normalize_cc(cc);
         if self.live_run.cc != cc {
-            self.live_run = LiveRunBuffer { cc, checkpoints: Vec::new() };
+            self.live_run = LiveRunBuffer {
+                cc,
+                checkpoints: Vec::new(),
+            };
         }
         if self.live_run.checkpoints.len() >= LIVE_RUN_MAX_CHECKPOINTS {
             self.live_run.checkpoints.remove(0);
@@ -2078,7 +1951,10 @@ impl PdBridge {
         let buf = std::mem::take(&mut self.live_run);
         self.pending_pick = None;
         let app = nav_app_hash(&buf.cc)?;
-        let opts = ReduceOptions { frozen_spans, ..ReduceOptions::default() };
+        let opts = ReduceOptions {
+            frozen_spans,
+            ..ReduceOptions::default()
+        };
         let run = NavRun::from_checkpoints_with(&app, &buf.checkpoints, None, &opts).ok()?;
         self.zone_vault.record_run(&run);
         if let Err(e) = self.zone_vault.save(&zone_vault_path(&self.quarantine_path)) {
@@ -2177,8 +2053,7 @@ impl PdBridge {
         if captured_privacy_epoch != self.rag.privacy_epoch.load(Ordering::Acquire) {
             return None;
         }
-        let (checked, _ok, _bad) =
-            draft_or_fallback(&raw_draft, &fact_source, &deterministic_fallback);
+        let (checked, _ok, _bad) = draft_or_fallback(&raw_draft, &fact_source, &deterministic_fallback);
         let summary = drop_verdict_words(&checked, verdict_judged_premium);
 
         let entry = LocalCourseSummaryEntry {
@@ -2194,9 +2069,7 @@ impl PdBridge {
         };
         let path = course_summary_sidecar_path(&self.quarantine_path);
         let mut sidecar = LocalCourseSummarySidecar::load(&path);
-        sidecar
-            .entries
-            .insert(format!("{}|{}", entry.cc, entry.course_hash), entry.clone());
+        sidecar.entries.insert(format!("{}|{}", entry.cc, entry.course_hash), entry.clone());
         if let Err(e) = sidecar.save(&path) {
             eprintln!("[pd] course summary sidecar not saved: {e:#}");
         }
@@ -2218,14 +2091,7 @@ impl PdBridge {
         let Some(run) = self.on_app_left(frozen_spans) else {
             return (None, None);
         };
-        let entry = self.summarize_closed_run_local_sidecar(
-            &cc,
-            &run,
-            verdict_judged_premium,
-            captured_privacy_epoch,
-            now_ms,
-            llm_reduce,
-        );
+        let entry = self.summarize_closed_run_local_sidecar(&cc, &run, verdict_judged_premium, captured_privacy_epoch, now_ms, llm_reduce);
         (Some(run), entry)
     }
 
@@ -2283,22 +2149,12 @@ impl PdBridge {
                 });
             }
         }
-        let pub_rows = self
-            .public_trial_rows
-            .get(&norm_cc)
-            .cloned()
-            .unwrap_or_default();
+        let pub_rows = self.public_trial_rows.get(&norm_cc).cloned().unwrap_or_default();
         build_live_web_rows(&local_rows, &pub_rows, &[])
     }
 
     /// 0 ms PII + profanity filter before waking child app, optimistic mirror insert, and enqueue.
-    pub fn enqueue_drop(
-        &mut self,
-        raw_cc: &str,
-        to: Option<&str>,
-        raw_text: &str,
-        now_ms: i64,
-    ) -> DropOutcome {
+    pub fn enqueue_drop(&mut self, raw_cc: &str, to: Option<&str>, raw_text: &str, now_ms: i64) -> DropOutcome {
         let scrubber = IngressPiiScrubber::with_seed_detector(&detect_seed_phrase_checked);
         let mut buf = raw_text.to_string();
         let text = match scrubber.inspect_and_scrub(&mut buf) {
@@ -2331,11 +2187,7 @@ impl PdBridge {
                     payload["to"] = json!(t);
                 }
                 if let Ok(resp) = guard.enqueue(payload) {
-                    if let Some(id) = resp
-                        .get("local_id")
-                        .or_else(|| resp.get("id"))
-                        .and_then(Value::as_str)
-                    {
+                    if let Some(id) = resp.get("local_id").or_else(|| resp.get("id")).and_then(Value::as_str) {
                         request_id = id.to_string();
                     }
                 }
@@ -2344,8 +2196,7 @@ impl PdBridge {
         if let Ok(mut m) = self.rag.mirror.lock() {
             m.enqueue_optimistic(&request_id, &cc, to, &text, now_ms);
         }
-        self.verdicts
-            .ensure_record(&request_id, &cc, to, &text, "queued");
+        self.verdicts.ensure_record(&request_id, &cc, to, &text, "queued");
         if let Some(sl) = &self.sync_loop {
             sl.request(true);
         }
@@ -2388,8 +2239,12 @@ impl PdBridge {
                     new_mine: true,
                     signed_in: self.vote_gate.signed_in,
                     sharing_consent: self.vote_gate.consent_share_outcomes,
-                    old_stored: notes.iter().any(|n| n.server_id.as_deref() == Some(&s.old_id) && n.state == "stored"),
-                    new_stored: notes.iter().any(|n| n.server_id.as_deref() == Some(&s.new_id) && n.state == "stored"),
+                    old_stored: notes
+                        .iter()
+                        .any(|n| n.server_id.as_deref() == Some(&s.old_id) && n.state == "stored"),
+                    new_stored: notes
+                        .iter()
+                        .any(|n| n.server_id.as_deref() == Some(&s.new_id) && n.state == "stored"),
                 };
                 let sync = supersede_sync(s.old_to.as_deref(), s.new_to.as_deref(), &facts);
                 let entry = QuarantineEntry::from_supersession(s, sync.into(), now_ms);
@@ -2474,11 +2329,7 @@ impl PdBridge {
     }
 
     /// Calls the 11th MCP tool `pd_analytic { action: "report" }` using a shared client handle.
-    pub fn query_analytic_with_client(
-        client: &Arc<Mutex<PdSyncClient>>,
-        host: &str,
-        query: &str,
-    ) -> Option<AnalyticBrief> {
+    pub fn query_analytic_with_client(client: &Arc<Mutex<PdSyncClient>>, host: &str, query: &str) -> Option<AnalyticBrief> {
         let mut guard = try_lock_for(client, Duration::from_millis(450))?;
         let resp = guard
             .call(
@@ -2517,9 +2368,7 @@ impl PdBridge {
     pub fn poll_overlay_view(&mut self, cc: Option<&str>, now_ms: i64) -> OverlaySyncView {
         if let Some(sl) = &self.sync_loop {
             let snap = sl.snapshot();
-            if snap.runs != self.last_snapshot.runs
-                || snap.unacked_rejections.len() != self.last_snapshot.unacked_rejections.len()
-            {
+            if snap.runs != self.last_snapshot.runs || snap.unacked_rejections.len() != self.last_snapshot.unacked_rejections.len() {
                 self.verdicts.ingest_sync_snapshot(&snap);
                 self.vote_gate.signed_in = !snap.auth_required && !snap.offline;
                 if self.vote_gate.signed_in {
@@ -2581,10 +2430,7 @@ pub struct AsyncQueryRequest<M> {
 /// Result emitted back to the pipeline main loop once the background query completes.
 pub enum AsyncQueryOutcome {
     Rag(RagOutcome),
-    Analytic {
-        epoch: u64,
-        brief: Option<AnalyticBrief>,
-    },
+    Analytic { epoch: u64, brief: Option<AnalyticBrief> },
 }
 
 pub struct AsyncQueryResult<M> {
@@ -2726,12 +2572,8 @@ pub fn parse_analytic_brief(host: &str, v: &Value) -> Option<AnalyticBrief> {
         .or_else(|| v.get("compare").and_then(|c| c.get("sessions")))
         .and_then(Value::as_u64)
         .map(|n| n as u32);
-    let insufficient_flag = v
-        .get("insufficient_sample")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let confidence_sufficient =
-        !insufficient_flag && AnalyticBrief::sample_sufficient(sessions, prev_sessions);
+    let insufficient_flag = v.get("insufficient_sample").and_then(Value::as_bool).unwrap_or(false);
+    let confidence_sufficient = !insufficient_flag && AnalyticBrief::sample_sufficient(sessions, prev_sessions);
     let window_summary = v
         .get("window_summary")
         .or_else(|| v.get("window"))
@@ -2739,11 +2581,7 @@ pub fn parse_analytic_brief(host: &str, v: &Value) -> Option<AnalyticBrief> {
         .unwrap_or("최근 기간")
         .to_string();
     let conversion_delta = confidence_sufficient
-        .then(|| {
-            v.get("conversion_delta")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+        .then(|| v.get("conversion_delta").and_then(Value::as_str).map(str::to_string))
         .flatten();
     let top_friction_trap = v
         .get("top_friction_trap")
@@ -2791,11 +2629,7 @@ fn simple_relay_sentence(text: &str) -> RelaySentence {
         .split_whitespace()
         .enumerate()
         .map(|(i, w)| {
-            let upos = if w.chars().any(|c| c.is_ascii_digit()) {
-                "NUM"
-            } else {
-                "NOUN"
-            };
+            let upos = if w.chars().any(|c| c.is_ascii_digit()) { "NUM" } else { "NOUN" };
             RelayToken {
                 text: w.to_string(),
                 lemma: w.to_lowercase(),
@@ -2918,13 +2752,7 @@ mod tests {
         coord.soft_deadline = Duration::from_millis(80);
 
         let sync_runs = Arc::new(AtomicU64::new(0));
-        let sync_loop = SyncLoop::start(
-            StubSyncRunner {
-                runs: sync_runs.clone(),
-            },
-            Duration::from_millis(15),
-            None,
-        );
+        let sync_loop = SyncLoop::start(StubSyncRunner { runs: sync_runs.clone() }, Duration::from_millis(15), None);
 
         let (ptx, prx) = mpsc::channel();
         let q = plan("eldenring.exe", "말레니아 2페이즈 물새난격 어떻게 피해?", None);
@@ -2941,7 +2769,10 @@ mod tests {
         // 0 ms PreThink emitted immediately
         assert!(matches!(prx.try_recv(), Ok(AvatarCmd::PreThink { epoch: 1 })));
         // Returned right around soft_deadline, NOT waiting for full slow deep call
-        assert!(elapsed < Duration::from_millis(200), "must not block on slow deep call: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "must not block on slow deep call: {elapsed:?}"
+        );
 
         match out {
             RagOutcome::Ready {
@@ -3005,9 +2836,7 @@ mod tests {
         let q_a = plan("eldenring.exe", "질문 A 보스 약점", None);
         let c1 = coord.clone();
         let q1 = q_a.clone();
-        let handle = std::thread::spawn(move || {
-            c1.retrieve(&q1, None, None, Arc::new(|_| Grade::Unrated), 1_000)
-        });
+        let handle = std::thread::spawn(move || c1.retrieve(&q1, None, None, Arc::new(|_| Grade::Unrated), 1_000));
 
         // 40 ms later: user fires question B (bumping ask_epoch from 1 -> 2)
         std::thread::sleep(Duration::from_millis(40));
@@ -3026,9 +2855,7 @@ mod tests {
         let q_priv = plan("eldenring.exe", "민감 전환 직전 질문", None);
         let c2 = coord.clone();
         let qp = q_priv.clone();
-        let handle2 = std::thread::spawn(move || {
-            c2.retrieve(&qp, None, None, Arc::new(|_| Grade::Unrated), 2_000)
-        });
+        let handle2 = std::thread::spawn(move || c2.retrieve(&qp, None, None, Arc::new(|_| Grade::Unrated), 2_000));
         std::thread::sleep(Duration::from_millis(40));
         let new_pe = coord.bump_privacy_epoch();
         assert_eq!(new_pe, 2);
@@ -3073,7 +2900,12 @@ mod tests {
                 exe_name: Some("GameOverlayUI.exe".into()),
                 title: "Steam Overlay".into(),
             },
-            rect: PxRect { left: 0, top: 0, right: 1920, bottom: 1080 },
+            rect: PxRect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
             display_affinity: 0,
             ex_style: WS_EX_NOACTIVATE,
             class_name: "vguiPopupWindow".into(),
@@ -3086,7 +2918,12 @@ mod tests {
                 exe_name: Some("GameOverlayUI.exe".into()),
                 title: "Steam Store Checkout".into(),
             },
-            rect: PxRect { left: 200, top: 150, right: 1400, bottom: 900 },
+            rect: PxRect {
+                left: 200,
+                top: 150,
+                right: 1400,
+                bottom: 900,
+            },
             display_affinity: 0,
             ex_style: 0,
             class_name: "vguiPopupWindow".into(),
@@ -3112,7 +2949,12 @@ mod tests {
             DropOutcome::BlockedProfanity
         );
         assert!(matches!(
-            bridge.enqueue_drop("eldenring.exe", None, "legal winner thank year wave sausage worth useful legal winner thank yellow", 1_000),
+            bridge.enqueue_drop(
+                "eldenring.exe",
+                None,
+                "legal winner thank year wave sausage worth useful legal winner thank yellow",
+                1_000
+            ),
             DropOutcome::BlockedPii { .. }
         ));
         let ok = bridge.enqueue_drop("eldenring.exe", None, "2페이즈는 냉기 항아리가 좋아", 1_000);
@@ -3202,15 +3044,37 @@ mod tests {
     #[test]
     fn live_loop_feeds_the_choice_book_and_closes_runs_into_the_zone_vault() {
         let tmp = std::env::temp_dir().join(format!("zena_live_loop_test_{}.json", std::process::id()));
-        let mut b = PdBridge::new(None, SharedEmbedder(Arc::new(HashedNgramEmbedder::default())), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), false, tmp);
+        let mut b = PdBridge::new(
+            None,
+            SharedEmbedder(Arc::new(HashedNgramEmbedder::default())),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            tmp,
+        );
         let p = BehaviorParams::default();
-        let (cc, list, detail) = ("shop.example", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-        let (cart, paid) = ("0xcccccccccccccccccccccccccccccccccccccccc", "0xdddddddddddddddddddddddddddddddddddddddd");
+        let (cc, list, detail) = (
+            "shop.example",
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        );
+        let (cart, paid) = (
+            "0xcccccccccccccccccccccccccccccccccccccccc",
+            "0xdddddddddddddddddddddddddddddddddddddddd",
+        );
         let labels = ["오늘의 특가", "장바구니", "주문 내역"];
         let fought = Episode {
             events: vec![
-                premium_discount_nav::Event { at_ms: 0, signal: premium_discount_nav::Signal::Retried, anchor: Some("#1".into()) },
-                premium_discount_nav::Event { at_ms: 500, signal: premium_discount_nav::Signal::RageClick, anchor: Some("#1".into()) },
+                premium_discount_nav::Event {
+                    at_ms: 0,
+                    signal: premium_discount_nav::Signal::Retried,
+                    anchor: Some("#1".into()),
+                },
+                premium_discount_nav::Event {
+                    at_ms: 500,
+                    signal: premium_discount_nav::Signal::RageClick,
+                    anchor: Some("#1".into()),
+                },
             ],
         };
         let mut t = 1_000_000;
@@ -3274,12 +3138,7 @@ mod tests {
     #[test]
     fn cn272_cross_cc_meta_trajectory_attributes_victory_credit_to_bridged_wiki_note() {
         let mut traj = TrajectoryLedger::default();
-        traj.record_edge(
-            "fextralife.com",
-            "eldenring.exe",
-            vec!["0xrelay-malenia-0001".to_string()],
-            10_000,
-        );
+        traj.record_edge("fextralife.com", "eldenring.exe", vec!["0xrelay-malenia-0001".to_string()], 10_000);
         let linked = traj.linked_ccs("eldenring.exe", 60_000);
         assert!(linked.contains(&"eldenring.exe".to_string()));
         assert!(linked.contains(&"fextralife.com".to_string()));
@@ -3456,17 +3315,10 @@ mod tests {
         assert!(!vault_json.contains("우측 성문 열기"), "ZoneVault must stay label-free");
 
         // 2) Privacy epoch bump mid-summary cancels output and drops entry
-        let dropped = bridge.summarize_closed_run_local_sidecar(
-            cc,
-            &run,
-            true,
-            0,
-            7_000,
-            &mut |_prompt| {
-                privacy_epoch.fetch_add(1, Ordering::AcqRel);
-                "단계 2건 소요 4500ms".to_string()
-            },
-        );
+        let dropped = bridge.summarize_closed_run_local_sidecar(cc, &run, true, 0, 7_000, &mut |_prompt| {
+            privacy_epoch.fetch_add(1, Ordering::AcqRel);
+            "단계 2건 소요 4500ms".to_string()
+        });
         assert!(dropped.is_none());
 
         let _ = std::fs::remove_file(&tmp);

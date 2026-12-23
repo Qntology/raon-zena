@@ -665,12 +665,7 @@ pub fn should_reinstate_standard_course(current_verdict: &Verdict) -> bool {
 
 /// Phase 4 Part 2 & Phase 5 Part 1: 코스·지름길 전용 로컬/글로벌 병렬 스탠스 브리핑 라인.
 /// 원본 해시·레시피 혼합 없이 `LocalOnly` · `WorksForMeOnly` · `FadedRecall` · `PinnedByUser` 를 발화 지침으로 변환한다.
-pub fn course_stance_brief_line(
-    view: &VerdictPairView,
-    label: &str,
-    saved_ms: Option<u32>,
-    locale: VerdictLocale,
-) -> String {
+pub fn course_stance_brief_line(view: &VerdictPairView, label: &str, saved_ms: Option<u32>, locale: VerdictLocale) -> String {
     let base = view.prompt_line(label, locale);
     match saved_ms.filter(|&ms| ms >= 1_000) {
         Some(ms) => {
@@ -1041,16 +1036,37 @@ mod tests {
         let p = Params::v2();
         let day_ms = 86_400_000i64;
         let obs = vec![
-            Obs { kind: "outcome".into(), sign: 1, weight: 1.0, credit: 1.0, at_ms: 0 },
-            Obs { kind: "outcome".into(), sign: 1, weight: 1.0, credit: 1.0, at_ms: 1_000 },
-            Obs { kind: "outcome".into(), sign: 1, weight: 1.0, credit: 1.0, at_ms: 2_000 },
+            Obs {
+                kind: "outcome".into(),
+                sign: 1,
+                weight: 1.0,
+                credit: 1.0,
+                at_ms: 0,
+            },
+            Obs {
+                kind: "outcome".into(),
+                sign: 1,
+                weight: 1.0,
+                credit: 1.0,
+                at_ms: 1_000,
+            },
+            Obs {
+                kind: "outcome".into(),
+                sign: 1,
+                weight: 1.0,
+                credit: 1.0,
+                at_ms: 2_000,
+            },
         ];
         let mut entry = LocalVerdictEntry::default();
         // Day 0: nav track confirms Premium (E=3.0 >= 2.0)
         let c0 = Case {
             now_ms: 3_000,
             track: "nav".into(),
-            prev: Prev { tier: Tier::Unrated, since_ms: 0 },
+            prev: Prev {
+                tier: Tier::Unrated,
+                since_ms: 0,
+            },
             obs: obs.clone(),
             baseline: Baselines {
                 primary: Some(crate::baseline_of(&[-0.4, -0.1, 0.0, 0.2, 0.3])),
@@ -1064,13 +1080,16 @@ mod tests {
         assert_eq!(f0, MemoryFreshness::Active);
 
         // Day 18 (~1.3 half-lives on 14d nav track): E ~ 1.23 in [1.0, 2.0) -> Unrated + FadedRecall!
-        let c18 = Case {
-            now_ms: 18 * day_ms,
-            ..c0
-        };
+        let c18 = Case { now_ms: 18 * day_ms, ..c0 };
         let (v18, f18) = entry.judge(&c18, &p).unwrap();
         assert_eq!(v18.tier, Tier::Unrated);
-        assert!(matches!(f18, MemoryFreshness::FadedRecall { past_tier: Tier::Premium, .. }));
+        assert!(matches!(
+            f18,
+            MemoryFreshness::FadedRecall {
+                past_tier: Tier::Premium,
+                ..
+            }
+        ));
         let view = VerdictPairView::resolve(Some(&v18), entry.recall_input(&obs), None, Some((3, 0)), None);
         let line = course_stance_brief_line(&view, "지하 통로", None, VerdictLocale::Ko);
         assert!(line.contains("예전 내 기록으로는 추천"), "{line}");

@@ -121,7 +121,11 @@ pub fn peripheral_visual_arc(theta_deg: f32, r: f32, urgent: bool) -> EdgeVisual
     } else {
         (EdgeSide::Bottom, (0.5 + 0.5 * rad.cos()).clamp(0.0, 1.0))
     };
-    let intensity = if urgent { 1.0 } else { (0.35 + 0.55 * r.clamp(0.0, 1.0)).clamp(0.25, 1.0) };
+    let intensity = if urgent {
+        1.0
+    } else {
+        (0.35 + 0.55 * r.clamp(0.0, 1.0)).clamp(0.25, 1.0)
+    };
     let haptic = if urgent {
         HapticPattern::DoubleUrgent
     } else if r >= 0.7 {

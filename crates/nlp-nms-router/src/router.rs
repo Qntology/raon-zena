@@ -493,11 +493,7 @@ impl NlpNmsRouter {
         let neg_counts = negation_counts(&n.words);
         for h in spans {
             let word_idxs = h.word_indices();
-            let max_neg = word_idxs
-                .iter()
-                .filter_map(|&idx| neg_counts.get(idx).copied())
-                .max()
-                .unwrap_or(0);
+            let max_neg = word_idxs.iter().filter_map(|&idx| neg_counts.get(idx).copied()).max().unwrap_or(0);
             let reading = read_span(&n.words, h.start, h.end);
             let negated = (max_neg % 2 == 1) || !reading.main;
             let key = &self.bank.entry(h.index).key;
@@ -564,9 +560,7 @@ impl NlpNmsRouter {
                             let fv = full_vec.get_or_insert_with(|| self.bank.embedder.embed(&n.text));
                             (text.clone(), fv.clone())
                         } else {
-                            let sv = span_vecs
-                                .entry(span.clone())
-                                .or_insert_with(|| self.bank.embedder.embed(&span));
+                            let sv = span_vecs.entry(span.clone()).or_insert_with(|| self.bank.embedder.embed(&span));
                             (span.clone(), sv.clone())
                         };
                         caught.insert(
